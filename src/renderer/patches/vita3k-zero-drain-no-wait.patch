@@ -1,0 +1,59 @@
+A zero-drain caller must not wait on the command queue.
+
+The port's live sink submits one command at a time from the guest's own thread and calls
+`process_batches` with a zero drain (src/renderer/src/port_commands.cpp, `drain_ms` = 0). After it
+has executed that command, `process_batches` loops back for "the next batch" and asks the queue for
+one with `top(3)` - a *timed futex wait* with a 3 us timeout. A timed futex sleep costs tens of
+microseconds, so the sink paid it once per command.
+
+Measured on a race (3,200 frames, `W2048_TRACE_RECORD_COST=1`): every record cost the same 62-73 us
+whatever it did (a cull-mode set 62.6 us, a texture bind 67.9 us, a draw 72.7 us), i.e. the cost was
+the plumbing and not the handler, and `process_batches` was 194.5 s of the run's 249.1 s. With this
+change the same run takes 32.96 s: `process_batches` 2.63 s, a program-state record 0.9 us, a draw
+15.9 us.
+
+A caller that passes `max_wait_ms > 0` still blocks exactly as before, which is what the emulator's
+own render thread does; nothing about the emulator's behaviour changes.
+
+diff --git a/vita3k/renderer/src/batch.cpp b/vita3k/renderer/src/batch.cpp
+index 6029f4c1..2419c7e3 100644
+--- a/vita3k/renderer/src/batch.cpp
++++ b/vita3k/renderer/src/batch.cpp
+@@ -948,8 +948,12 @@ void process_batches(renderer::State &state, const FeatureState &features, MemSt
+         if (state.async_flip_requested.load(std::memory_order_relaxed))
+             return;
+ 
+-        // Try to wait for a batch (about 2 or 3ms, game should be fast for this)
+-        auto cmd_list = state.command_buffer_queue.top(3);
++        // Try to wait for a batch (about 2 or 3ms, game should be fast for this). A caller that
++        // asked for a zero drain is not waiting for a producer at all - the port's live sink submits
++        // from the guest's own thread and drains after every command - so it gets a non-blocking
++        // peek instead of a timed futex wait it can never be woken out of early.
++        auto cmd_list = (max_wait_ms > 0) ? state.command_buffer_queue.top(3)
++                                          : state.command_buffer_queue.try_top();
+ 
+         if (!cmd_list || !is_cmd_ready(mem, *cmd_list)) {
+             // beginning of the game or homebrew not using gxm
+diff --git a/vita3k/threads/include/threads/queue.h b/vita3k/threads/include/threads/queue.h
+index 48d27797..2dca08bc 100644
+--- a/vita3k/threads/include/threads/queue.h
++++ b/vita3k/threads/include/threads/queue.h
+@@ -53,6 +53,18 @@ public:
+         return std::make_unique<T>(item);
+     }
+ 
++    /* A peek that never sleeps. `top(ms)` costs a timed futex wait when the queue is empty, which is
++     * tens of microseconds - the port's live sink calls process_batches once per command with a zero
++     * drain (src/renderer), so that wait was paid ~2.9M times a run and dominated everything else
++     * (GUARDRAILS: a synchronous sink pays the render thread's idle wait). */
++    std::unique_ptr<T> try_top() {
++        std::unique_lock<std::mutex> mlock(mutex_);
++        if (aborted || queue_.empty()) {
++            return {};
++        }
++        return std::make_unique<T>(queue_.front());
++    }
++
+     std::unique_ptr<T> pop(const int ms = 0) {
+         T item{ T() };
+         {

@@ -1,0 +1,43 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 0978708c..3cc00cea 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -141,6 +141,26 @@ if(CMAKE_HOST_WIN32 AND (CMAKE_CXX_COMPILER_ID STREQUAL "Clang"))
+ 	string(APPEND CMAKE_CXX_FLAGS " -Xclang -fno-pch-timestamp")
+ endif()
+ 
++# libstdc++ 13+ hides the C++23 <expected> header unless __cpp_concepts >= 202002L,
++# but Clang still reports 201907L for that macro (the later concepts defect reports
++# aren't implemented), so std::expected would silently be missing in a C++23 build.
++# Tell the feature test macro the truth, since <expected> is otherwise usable here.
++if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
++	include(CheckCXXSourceCompiles)
++	set(_vita3k_saved_required_flags "${CMAKE_REQUIRED_FLAGS}")
++	set(CMAKE_REQUIRED_FLAGS "${CMAKE_REQUIRED_FLAGS} -std=c++23")
++	check_cxx_source_compiles("
++		#include <expected>
++		static_assert(__cpp_lib_expected >= 202211L);
++		int main() { return 0; }" VITA3K_HAVE_STD_EXPECTED)
++	set(CMAKE_REQUIRED_FLAGS "${_vita3k_saved_required_flags}")
++	unset(_vita3k_saved_required_flags)
++	if(NOT VITA3K_HAVE_STD_EXPECTED)
++		message(STATUS "Clang is using a libstdc++ without std::expected, defining __cpp_lib_expected")
++		add_compile_definitions("__cpp_lib_expected=202211L")
++	endif()
++endif()
++
+ # Allow per-translation-unit parallel builds when using MSVC
+ if(CMAKE_GENERATOR MATCHES "Visual Studio" AND (CMAKE_C_COMPILER_ID MATCHES "MSVC|Intel|Clang" OR CMAKE_CXX_COMPILER_ID MATCHES "MSVC|Intel|Clang"))
+ 	string(APPEND CMAKE_C_FLAGS " /MP")
+diff --git a/cmake/qt6.cmake b/cmake/qt6.cmake
+index 136fcc16..720954ba 100644
+--- a/cmake/qt6.cmake
++++ b/cmake/qt6.cmake
+@@ -1,7 +1,6 @@
+ # Qt6 discovery and configuration for Vita3K
+ # Provides the vita3k::qt6 INTERFACE target.
+ add_library(vita3k_qt6 INTERFACE)
+-
+ set(VITA3K_QT_MIN_VER 6.11.0)
+ 
+ set(VITA3K_QT_COMPONENTS Core Gui Widgets Network Concurrent Svg Multimedia LinguistTools)

@@ -1,0 +1,55 @@
+diff --git a/vita3k/renderer/src/vulkan/scene.cpp b/vita3k/renderer/src/vulkan/scene.cpp
+index a408bb2e..0ed03d25 100644
+--- a/vita3k/renderer/src/vulkan/scene.cpp
++++ b/vita3k/renderer/src/vulkan/scene.cpp
+@@ -627,21 +627,21 @@ static void bind_vertex_streams(VKContext &context, MemState &mem, uint32_t inst
+         }
+     }
+ 
+-    if (context.state.mapping_method == MappingMethod::DoubleBuffer) {
+-        for (int i = 0; i < max_stream_idx; i++)
+-            state.vertex_streams[i].size = 0;
++    for (int i = 0; i < max_stream_idx; i++)
++        state.vertex_streams[i].size = 0;
+ 
+-        // same as in SceGxm.cpp
+-        for (const SceGxmVertexAttribute &attribute : vertex_program.attributes) {
+-            const SceGxmAttributeFormat attribute_format = static_cast<SceGxmAttributeFormat>(attribute.format);
+-            const size_t attribute_size = gxm::attribute_format_size(attribute_format) * attribute.componentCount;
+-            const SceGxmVertexStream &stream = vertex_program.streams[attribute.streamIndex];
+-            const SceGxmIndexSource index_source = static_cast<SceGxmIndexSource>(stream.indexSource);
+-            const size_t data_passed_length = gxm::is_stream_instancing(index_source) ? ((instance_count - 1) * stream.stride) : (max_index * stream.stride);
+-            const size_t data_length = attribute.offset + data_passed_length + attribute_size;
+-            state.vertex_streams[attribute.streamIndex].size = std::max<size_t>(state.vertex_streams[attribute.streamIndex].size, data_length);
+-        }
++    // same as in SceGxm.cpp
++    for (const SceGxmVertexAttribute &attribute : vertex_program.attributes) {
++        const SceGxmAttributeFormat attribute_format = static_cast<SceGxmAttributeFormat>(attribute.format);
++        const size_t attribute_size = gxm::attribute_format_size(attribute_format) * attribute.componentCount;
++        const SceGxmVertexStream &stream = vertex_program.streams[attribute.streamIndex];
++        const SceGxmIndexSource index_source = static_cast<SceGxmIndexSource>(stream.indexSource);
++        const size_t data_passed_length = gxm::is_stream_instancing(index_source) ? ((instance_count - 1) * stream.stride) : (max_index * stream.stride);
++        const size_t data_length = attribute.offset + data_passed_length + attribute_size;
++        state.vertex_streams[attribute.streamIndex].size = std::max<size_t>(state.vertex_streams[attribute.streamIndex].size, data_length);
++    }
+ 
++    if (context.state.mapping_method == MappingMethod::DoubleBuffer) {
+         for (int i = 0; i < max_stream_idx; i++) {
+             if (state.vertex_streams[i].data)
+                 // on the PS Vita, shader stores are used most of the time to write to a vertex buffer
+@@ -1008,6 +1008,15 @@ void draw(VKContext &context, SceGxmPrimitiveType type, SceGxmIndexFormat format
+         context.render_cmd.bindIndexBuffer(buffer, offset, index_type);
+     } else if (!ordered_indices) {
+         const size_t index_buffer_size = index_size * count;
++        if (count > 0 && indices_ptr != nullptr) {
++            if (format == SCE_GXM_INDEX_FORMAT_U16) {
++                const uint16_t *data = static_cast<const uint16_t *>(indices_ptr);
++                max_index = *std::max_element(&data[0], &data[count]);
++            } else {
++                const uint32_t *data = static_cast<const uint32_t *>(indices_ptr);
++                max_index = *std::max_element(&data[0], &data[count]);
++            }
++        }
+         context.index_stream_ring_buffer.allocate(context.prerender_cmd, index_buffer_size, indices_ptr);
+         context.render_cmd.bindIndexBuffer(context.index_stream_ring_buffer.handle(), context.index_stream_ring_buffer.data_offset, index_type);
+     }

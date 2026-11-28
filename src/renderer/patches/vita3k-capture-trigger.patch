@@ -1,0 +1,237 @@
+diff --git a/vita3k/io/src/io.cpp b/vita3k/io/src/io.cpp
+index 5b0c00fe..cd4a5b73 100644
+--- a/vita3k/io/src/io.cpp
++++ b/vita3k/io/src/io.cpp
+@@ -17,7 +17,18 @@
+ 
+ #include <io/device.h>
+ #include <io/functions.h>
++#include <cstring>
+ #include <io/io.h>
++
++/* `W2048_CAPTURE_ON_RACE`: stage one of the recorder's capture trigger, defined in
++ * renderer/src/batch.cpp. The IO module is not given the renderer's include path, so the declaration
++ * is repeated here rather than in a header - the linker is what keeps the two in step. See
++ * renderer/src/batch.cpp for the state and the second stage. */
++namespace renderer {
++namespace port_capture_trigger {
++void note_path(const char *path);
++}
++}
+ #include <io/state.h>
+ #include <io/types.h>
+ #include <io/util.h>
+@@ -339,6 +350,13 @@ static int host_open_error(const int error) {
+ }
+ 
+ SceUID open_file(IOState &io, const char *path, const int flags, const fs::path &vita_fs_path, const char *export_name) {
++    /* `W2048_CAPTURE_ON_RACE`: report the engine asking for a track profile. Stage two of the capture
++     * trigger lives in renderer/src/batch.cpp and arms on a frame's draw count; this report is logged
++     * beside it so two runs can be compared, and it arms nothing (the archive is what reaches this
++     * function on the emulator - see the comment there). One substring test per open. */
++    if (path != nullptr && std::strstr(path, "TrackProfiles") != nullptr) {
++        renderer::port_capture_trigger::note_path(path);
++    }
+     auto device = device::get_device(path);
+     auto device_for_icase = device;
+     if (device == VitaIoDevice::_INVALID) {
+diff --git a/vita3k/renderer/src/batch.cpp b/vita3k/renderer/src/batch.cpp
+index 2419c7e3..2691e984 100644
+--- a/vita3k/renderer/src/batch.cpp
++++ b/vita3k/renderer/src/batch.cpp
+@@ -32,6 +32,7 @@
+ #include <gxm/functions.h>
+ #include <mem/functions.h>
+ #include <cstdio>
++#include <atomic>
+ #include <cstdlib>
+ #include <cstring>
+ #include <algorithm>
+@@ -123,6 +124,34 @@ static std::chrono::steady_clock::time_point capture_deadline;
+  * into a run - the menu, the first real 3D scene - and the first frames are the intro video, so a
+  * capture has to be able to start late. Frames are counted whether or not the recorder is recording. */
+ static std::uint32_t first_frame_to_capture = 1;
++
++/* `W2048_CAPTURE_ON_RACE`: two-stage trigger, the same rule and the same switch names as the runtime's
++ * (src/runtime/gxm_capture.c, `gxm_capture_note_race_start`).
++ *
++ * Stage one is the engine asking for a track profile, reported from the IO module through
++ * `capture_trigger.h`; it is set from the guest thread and read here on the render thread, hence the
++ * atomic. Stage two is the first frame after that which draws at least `race_min_draws` times: the
++ * prompt screen draws the populated world behind it, so the threshold is what separates "loading" from
++ * "a world is on screen". Neither stage needs a frame number, so how fast the presses arrive cannot
++ * move the capture. */
++static std::atomic<bool> race_request_seen{false};
++static bool race_trigger = false;
++static std::uint32_t race_min_draws = 200;
++static std::uint32_t race_after = 0;
++static std::uint32_t race_frame_draws = 0;
++static bool race_armed = false;
++/* `W2048_TRACE_RACE_TRIGGER`: one line per frame with the draws it issued and whether stage one has
++ * been seen yet. The draw count is what arms the capture, so it is the number that has to be read
++ * before trusting a threshold - measured on our own build, the frontend and the loading screens draw
++ * 18-40 and the first frame of the race draws 403. */
++static bool trace_race_trigger = false;
++
++void note_race_request() {
++    if (!race_request_seen.exchange(true) && trace_race_trigger) {
++        LOG_INFO("renderer-port recorder: a track profile was requested; the next frame with >= {} "
++                 "draws arms the capture", race_min_draws);
++    }
++}
+ /* Every frame boundary the recorder has seen (1-based), recorded or not. */
+ static std::uint32_t frames_seen = 0;
+ /* Reference images (`W2048_REF_PPM=<prefix>`): at frame boundaries - every `W2048_REF_EVERY` of them
+@@ -203,9 +232,25 @@ static bool readable(MemState &mem, std::uint32_t address) {
+     return is_valid_addr(mem, address & 0xFFFFF000u);
+ }
+ 
++/* Four KiB a page. 65,536 pages is 256 MB and was reached by a *single* frame of the race (the
++ * runtime's own capture of the same moment holds 114,081); a capture that hits the cap stops adding
++ * quietly, which reads as a replay that samples half a texture. 131,072 pages is 512 MB worst case. */
++static constexpr std::size_t max_captured_pages = 131072;
++
+ static void capture_page(MemState &mem, std::uint32_t address, int depth) {
+     const std::uint32_t page = address & 0xFFFFF000u;
+-    if (page_set.contains(page) || captured_pages.size() >= 65536 || !readable(mem, page)) {
++    if (page_set.contains(page)) {
++        return;
++    }
++    if (captured_pages.size() >= max_captured_pages) {
++        static bool reported = false;
++        if (!reported) {
++            reported = true;
++            LOG_WARN("renderer-port recorder: page budget reached ({} pages); the capture will be incomplete from here", max_captured_pages);
++        }
++        return;
++    }
++    if (!readable(mem, page)) {
+         return;
+     }
+     page_set.insert(page);
+@@ -270,6 +315,36 @@ static bool enabled(MemState &mem, const renderer::Command &command) {
+                 first_frame_to_capture = static_cast<std::uint32_t>(value);
+             }
+         }
++        if (const char *const race = std::getenv("W2048_CAPTURE_ON_RACE")) {
++            race_trigger = (*race != 0 && *race != '0');
++        }
++        if (std::getenv("W2048_TRACE_RACE_TRIGGER") != nullptr) {
++            trace_race_trigger = true;
++        }
++        if (race_trigger) {
++            if (const char *const min = std::getenv("W2048_CAPTURE_MIN_DRAWS")) {
++                const long value = std::strtol(min, nullptr, 10);
++                if (value > 0) {
++                    race_min_draws = static_cast<std::uint32_t>(value);
++                }
++            }
++            if (const char *const after = std::getenv("W2048_CAPTURE_AFTER")) {
++                const long value = std::strtol(after, nullptr, 10);
++                if (value > 0) {
++                    race_after = static_cast<std::uint32_t>(value);
++                }
++            }
++            /* Nothing is recorded until the trigger fires: a boot is minutes of frontend frames and
++             * the page budget is what a capture of it would spend. */
++            first_frame_to_capture = 0xFFFFFFFFu;
++            /* The gate is the draw count alone. The track-profile request is *logged* but not
++             * required: on the emulator the game's own libfios2 resolves a fios path inside guest code
++             * and the path that reaches `io::open_file` is the archive, never the entry name, so a
++             * substring test on it is not a signal that can be relied on to fire (GUARDRAILS 43 - a
++             * filter that never fires looks exactly like a capture that never arms). */
++            LOG_INFO("renderer-port recorder: waiting for the first frame with >= {} draws, then {} "
++                     "frame(s) later", race_min_draws, race_after);
++        }
+         if (const char *const seconds = std::getenv("W2048_CAPTURE_SECONDS")) {
+             const long value = std::strtol(seconds, nullptr, 10);
+             if (value > 0) {
+@@ -763,6 +838,36 @@ static void dump_frame_images(renderer::Context *context, std::uint32_t frame, b
+ }
+ 
+ static void after_command(MemState &mem, const renderer::Command &command, renderer::Context *context) {
++    if (race_trigger && recording && !race_armed) {
++        if (command.opcode == renderer::CommandOpcode::Draw) {
++            race_frame_draws++;
++        } else if (command.opcode == renderer::CommandOpcode::NewFrame) {
++            if (trace_race_trigger) {
++                LOG_INFO("renderer-port recorder: frame {} drew {} (track profile request {})",
++                         frames_seen, race_frame_draws,
++                         race_request_seen.load() ? "seen" : "not seen");
++            }
++            if (race_frame_draws >= race_min_draws) {
++                race_armed = true;
++                first_frame_to_capture = frames_seen + 1 + race_after;
++                LOG_INFO("renderer-port recorder: race armed at frame {} ({} draws); capturing {} "
++                         "frame(s) from frame {}", frames_seen + 1, race_frame_draws,
++                         frames_to_capture, first_frame_to_capture);
++                /* One run has to produce the capture *and* the digest of the same frames: the frame
++                 * number cannot be named in advance, so `W2048_DIGEST_FOLLOW_CAPTURE` takes the window
++                 * from the capture instead of from `W2048_DIGEST`. */
++                if (std::getenv("W2048_DIGEST_FOLLOW_CAPTURE") != nullptr) {
++                    port_trace::follow_capture(first_frame_to_capture,
++                        first_frame_to_capture + frames_to_capture - 1);
++                    LOG_INFO("renderer-port recorder: digest window follows the capture (frames {}-{})",
++                             first_frame_to_capture, first_frame_to_capture + frames_to_capture - 1);
++                }
++            }
++            /* Every frame, not only while pending: a counter that only resets inside the trigger
++             * accumulated a whole run's draws and armed on the first frame after the request. */
++            race_frame_draws = 0;
++        }
++    }
+     if (reference_prefix != nullptr) {
+         if (command.opcode == renderer::CommandOpcode::Draw) {
+             note_draw(context);
+@@ -863,6 +968,13 @@ static void maybe_finish(MemState &mem) {
+ }
+ 
+ } // namespace port_capture
++
++/* Called from the IO module when the engine opens a track profile: stage one of the race trigger. */
++namespace port_capture_trigger {
++void note_path(const char *) {
++    port_capture::note_race_request();
++}
++} // namespace port_capture_trigger
+ /* --- end recorder ---------------------------------------------------------------------------- */
+ 
+ static void process_batch(renderer::State &state, const FeatureState &features, MemState &mem, Config &config, CommandList &command_list) {
+diff --git a/vita3k/renderer/src/port_trace.h b/vita3k/renderer/src/port_trace.h
+index 95327fa9..2adf9b62 100644
+--- a/vita3k/renderer/src/port_trace.h
++++ b/vita3k/renderer/src/port_trace.h
+@@ -76,8 +76,12 @@ struct DigestRange {
+     std::uint32_t last = 0xFFFFFFFF;
+ };
+ 
+-inline const DigestRange &digest_range() {
+-    static const DigestRange range = [] {
++/* The range, once parsed. `W2048_DIGEST_FOLLOW_CAPTURE` replaces it at the moment the race trigger
++ * arms (`port_capture`, batch.cpp): a frame number chosen in advance cannot name the race, because
++ * which frame the race starts on depends on how many frames the intro and the menus took - and the
++ * digest is the instrument a capture is checked with, so it has to cover the frames the capture holds. */
++inline DigestRange &mutable_digest_range() {
++    static DigestRange range = [] {
+         DigestRange value;
+         const char *const text = std::getenv("W2048_DIGEST");
+         if (text == nullptr || *text == 0) {
+@@ -101,6 +105,18 @@ inline const DigestRange &digest_range() {
+     return range;
+ }
+ 
++inline const DigestRange &digest_range() {
++    return mutable_digest_range();
++}
++
++/* Called by the recorder when the capture arms, with the first and last frame the capture will hold. */
++inline void follow_capture(const std::uint32_t first, const std::uint32_t last) {
++    DigestRange &range = mutable_digest_range();
++    range.enabled = true;
++    range.first = first;
++    range.last = last;
++}
++
+ inline bool digesting() {
+     const DigestRange &range = digest_range();
+     return range.enabled && current_frame >= range.first && current_frame <= range.last;

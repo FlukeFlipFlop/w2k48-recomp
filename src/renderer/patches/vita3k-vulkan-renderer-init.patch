@@ -1,0 +1,39 @@
+diff --git a/vita3k/renderer/src/vulkan/renderer.cpp b/vita3k/renderer/src/vulkan/renderer.cpp
+index eeebc27c..da52b12d 100644
+--- a/vita3k/renderer/src/vulkan/renderer.cpp
++++ b/vita3k/renderer/src/vulkan/renderer.cpp
+@@ -662,6 +662,7 @@ bool VKState::create(std::unique_ptr<renderer::State> &state, const Config &conf
+             .fillModeNonSolid = physical_device_features.fillModeNonSolid,
+             .wideLines = physical_device_features.wideLines,
+             .samplerAnisotropy = physical_device_features.samplerAnisotropy,
++            .textureCompressionBC = physical_device_features.textureCompressionBC,
+             .occlusionQueryPrecise = physical_device_features.occlusionQueryPrecise,
+             .fragmentStoresAndAtomics = physical_device_features.fragmentStoresAndAtomics,
+             .shaderStorageImageExtendedFormats = physical_device_features.shaderStorageImageExtendedFormats,
+@@ -1047,7 +1048,7 @@ void VKState::late_init(const Config &cfg, const std::string_view game_id, MemSt
+ 
+     pipeline_cache.init(support_rasterized_order_access);
+ 
+-    texture_cache.init(true, texture_folder(), game_id);
++    texture_cache.init(false, texture_folder(), game_id);
+ }
+ 
+ void VKState::cleanup() {
+@@ -1345,6 +1346,8 @@ void VKState::set_screen_filter(const std::string_view &filter) {
+ }
+ 
+ bool VKState::map_memory(MemState &mem, Ptr<void> address, uint32_t size) {
++    if (!features.enable_memory_mapping)
++        return true;
+     assert(features.enable_memory_mapping);
+     // the address should be 4K aligned
+     assert((address.address() & 4095) == 0);
+@@ -1576,6 +1579,8 @@ bool VKState::map_memory(MemState &mem, Ptr<void> address, uint32_t size) {
+ }
+ 
+ void VKState::unmap_memory(MemState &mem, Ptr<void> address) {
++    if (!features.enable_memory_mapping)
++        return;
+     assert(features.enable_memory_mapping);
+ 
+     auto ite = mapped_memories.find(address.address());

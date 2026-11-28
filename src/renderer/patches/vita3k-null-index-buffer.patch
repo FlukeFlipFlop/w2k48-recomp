@@ -1,0 +1,28 @@
+diff --git a/vita3k/renderer/src/vulkan/scene.cpp b/vita3k/renderer/src/vulkan/scene.cpp
+index 133adb1d..2c8c57b5 100644
+--- a/vita3k/renderer/src/vulkan/scene.cpp
++++ b/vita3k/renderer/src/vulkan/scene.cpp
+@@ -783,12 +783,22 @@ static void framebuffer_fetch_barrier(VKContext &context) {
+ 
+ void draw(VKContext &context, SceGxmPrimitiveType type, SceGxmIndexFormat format,
+     Ptr<void> indices, size_t count, uint32_t instance_count, MemState &mem, const Config &config) {
++    // A draw with no index buffer has nothing to upload. `indices.get(mem)` on address 0 resolves to
++    // the start of the memory region, and the index upload below then reads whatever is there as
++    // geometry - a live attract run with the race loop running but no track geometry faulted here,
++    // in the `max_element` below, on 0x0. The runtime refuses these with the SDK's
++    // SCE_GXM_ERROR_INVALID_POINTER before it records them, so a draw that still reaches this is a
++    // caller bug rather than a draw to approximate.
++    if (indices.address() == 0 || count == 0) {
++        return;
++    }
++
+     const SceGxmFragmentProgram &gxm_fragment_program = *context.record.fragment_program.get(mem);
+ 
+     void *indices_ptr = indices.get(mem);
+ 
++    const GxmRecordState &r = context.record;
+     if (port_trace::draw_enabled()) {
+-        const GxmRecordState &r = context.record;
+         std::printf("port-trace: draw %s, %zu indices (0x%08x, %s), %u instance(s), memory mapping %d, "
+                     "mapping method %d, pipeline %p, in render pass %d\n",
+                     port_trace::name(type), count, indices.address(),

@@ -1,0 +1,90 @@
+diff --git a/vita3k/renderer/src/vulkan/texture.cpp b/vita3k/renderer/src/vulkan/texture.cpp
+index 15c5c370..03a62f43 100644
+--- a/vita3k/renderer/src/vulkan/texture.cpp
++++ b/vita3k/renderer/src/vulkan/texture.cpp
+@@ -27,6 +27,8 @@
+ #include <util/align.h>
+ #include <vkutil/vkutil.h>
+ 
++#include <set>
++
+ #include "../port_trace.h"
+ 
+ namespace renderer::vulkan {
+@@ -488,8 +490,20 @@ void VKTextureCache::configure_texture(const SceGxmTexture &gxm_texture) {
+     };
+     image.view = state.device.createImageView(view_info);
+ 
+-    if (!gxm_texture.normalize_mode)
+-        LOG_ERROR("Unhandled unnormalized texture, please report it to the developers");
++    // An unnormalized texture is sampled with texel coordinates; the sampler below has to say so
++    // (Vulkan only allows it with clamp addressing, nearest filtering and one mip level). Report the
++    // *shapes* this happens for once each: one line per texture was a per-draw spdlog flush on the
++    // render thread, which is felt as a stutter, and the information wanted is the format, not the
++    // count.
++    if (!gxm_texture.normalize_mode) {
++        static std::set<uint64_t> reported;
++        const uint64_t shape = (uint64_t(width) << 32) | (uint64_t(height) << 16) |
++                               static_cast<uint64_t>(base_format);
++        if (reported.size() < 16 && reported.insert(shape).second)
++            LOG_WARN("Unnormalized texture sampled with texel coordinates ({}x{}, base format 0x{:X}); "
++                     "sampler built with clamp + nearest (texture.cpp)",
++                     width, height, static_cast<unsigned>(base_format));
++    }
+ 
+     prepare_staging_buffer(true);
+ }
+@@ -616,24 +630,45 @@ void VKTextureCache::configure_sampler(size_t index, const SceGxmTexture &textur
+         mag_filter = SCE_GXM_TEXTURE_FILTER_POINT;
+     }
+ 
++    // A texture with normalize_mode == 0 takes its coordinates in texels, and Vulkan has one way to
++    // say that - VK_TRUE on the sampler - with rules attached: clamp addressing only, nearest
++    // filtering and mipmapping, and minLod == maxLod == 0 (VUID-VkSamplerCreateInfo-
++    // unnormalizedCoordinates-01072..01077). GXM's own rules for the mode are the same shape, since a
++    // texel coordinate leaves no room for an interpolated sample. Sampling one as if it were
++    // normalized wraps a coordinate in [0..width] thousands of times, which is the "mangled texture"
++    // the ship preview showed.
++    const bool unnormalized = !texture.normalize_mode;
++    if (unnormalized) {
++        mag_filter = SCE_GXM_TEXTURE_FILTER_POINT;
++        min_filter = SCE_GXM_TEXTURE_FILTER_POINT;
++    }
++
+     // create sampler
+     vk::SamplerCreateInfo sampler_info{
+         .magFilter = texture::translate_filter(mag_filter),
+         .minFilter = texture::translate_filter(min_filter),
+-        .mipmapMode = texture.mip_filter ? vk::SamplerMipmapMode::eLinear : vk::SamplerMipmapMode::eNearest,
+-        .addressModeU = texture::translate_address_mode(uaddr),
+-        .addressModeV = texture::translate_address_mode(vaddr),
+-        .addressModeW = vk::SamplerAddressMode::eRepeat,
++        .mipmapMode = (unnormalized || !texture.mip_filter) ? vk::SamplerMipmapMode::eNearest
++                                                            : vk::SamplerMipmapMode::eLinear,
++        .addressModeU = unnormalized ? vk::SamplerAddressMode::eClampToEdge
++                                     : texture::translate_address_mode(uaddr),
++        .addressModeV = unnormalized ? vk::SamplerAddressMode::eClampToEdge
++                                     : texture::translate_address_mode(vaddr),
++        .addressModeW = unnormalized ? vk::SamplerAddressMode::eClampToEdge
++                                     : vk::SamplerAddressMode::eRepeat,
+         .mipLodBias = (static_cast<float>(texture.lod_bias) - 31.f) / 8.f,
+         .maxAnisotropy = static_cast<float>(anisotropic_filtering),
+         .compareEnable = VK_FALSE,
+-        .minLod = static_cast<float>(texture.true_lod_min()),
+-        .maxLod = VK_LOD_CLAMP_NONE,
+-        .unnormalizedCoordinates = VK_FALSE,
++        .minLod = unnormalized ? 0.f
++                               : static_cast<float>(texture.true_lod_min()),
++        .maxLod = unnormalized ? 0.f : VK_LOD_CLAMP_NONE,
++        .unnormalizedCoordinates = unnormalized ? VK_TRUE : VK_FALSE,
+     };
+ 
+     // when using nearest filter, disable anisotropy as the pixels can contain data other than color
+-    sampler_info.anisotropyEnable = (anisotropic_filtering > 1) && (sampler_info.magFilter != vk::Filter::eNearest || sampler_info.minFilter != vk::Filter::eNearest);
++    // (and an unnormalized sampler may not enable it at all)
++    sampler_info.anisotropyEnable = (anisotropic_filtering > 1) && !unnormalized &&
++                                    (sampler_info.magFilter != vk::Filter::eNearest ||
++                                     sampler_info.minFilter != vk::Filter::eNearest);
+ 
+     sampler = state.device.createSampler(sampler_info);
+ }

@@ -1,0 +1,69 @@
+Texture cache: hash the partial edge pages of a page-protected texture (ANOM-089).
+
+A texture of 4 or more host pages is not hashed; it is write-protected on the whole pages strictly inside its data and
+re-uploaded when a store there faults. A guest store to the partial head page [start, align_up(start)) or tail page
+[align_down(end), end) never faults, so the cached copy stays stale for ever. WipEout 2048's Zone-race lighting ring
+(three 256x32 RGBA8 slots, 32 KB apart, starting 0xab0 into a page) is rewritten every frame in the first 0x2C4 bytes of
+each slot, all in the head page: each slot was uploaded once and never again.
+
+The cache now keeps a hash of the texture's own bytes in those two edge ranges (never the neighbours' share of the page)
+in TextureCacheInfo::edge_hash. At each bind `upload = dirty || edge hash changed`; the hash is stored when the texture
+is uploaded (before the read, so a store in between costs one extra upload). Textures with aligned edges and the hash
+path are unchanged.
+
+diff --git a/vita3k/renderer/include/renderer/texture_cache.h b/vita3k/renderer/include/renderer/texture_cache.h
+index ff5f5cb2..6c57557f 100644
+--- a/vita3k/renderer/include/renderer/texture_cache.h
++++ b/vita3k/renderer/include/renderer/texture_cache.h
+@@ -55,6 +55,8 @@ struct TextureCacheInfo {
+     bool use_hash = false;
+     // written by the page-fault handler (guest thread), read by the thread that binds textures
+     std::atomic<bool> dirty{ false };
++    // protect path only: hash of the texture's bytes in its unprotected partial edge pages (ANOM-089)
++    uint64_t edge_hash = 0;
+     // used for texture importation
+     bool is_imported = false;
+     bool is_srgb = false;
+diff --git a/vita3k/renderer/src/texture/cache.cpp b/vita3k/renderer/src/texture/cache.cpp
+index 76d198cb..5e4dbb1b 100644
+--- a/vita3k/renderer/src/texture/cache.cpp
++++ b/vita3k/renderer/src/texture/cache.cpp
+@@ -72,6 +72,20 @@ uint64_t hash_texture_data(const SceGxmTexture &texture, uint32_t texture_size,
+     }
+ }
+ 
++// ANOM-089: a texture on the protect path is write-protected only on the whole pages strictly inside its data, so a guest
++// store to its partial head page [start, protect_begin) or tail page [protect_end, end) never faults. Hash those edge bytes
++// (only the texture's own bytes, never the neighbours' parts of the page) so the next bind sees such a store.
++static uint64_t hash_texture_edges(const SceGxmTexture &texture, uint32_t texture_size, Address protect_begin, Address protect_end, const MemState &mem) {
++    const Address start = texture.data_addr << 2;
++    const Address end = start + texture_size;
++    uint64_t h = 0;
++    if (protect_begin > start)
++        h = hash_data(Ptr<const uint8_t>(start).get(mem), protect_begin - start);
++    if (end > protect_end)
++        h ^= hash_data(Ptr<const uint8_t>(protect_end).get(mem), end - protect_end) * 3;
++    return h;
++}
++
+ // Function to hash an arbitrary swizzled texture in the most optimized way possible
+ // this is a recursive function which calls itself on the 4 higher block making the sizzle
+ // once a block entirely in the swizzle is found, it stops and hash it
+@@ -762,7 +776,7 @@ void TextureCache::cache_and_bind_texture(const SceGxmTexture &gxm_texture, MemS
+         } else {
+             range_protect_begin = align(gxm_texture.data_addr << 2, mem.host_page_size);
+             range_protect_end = align_down((gxm_texture.data_addr << 2) + info->texture_size, mem.host_page_size);
+-            upload = info->dirty;
++            upload = info->dirty || hash_texture_edges(gxm_texture, info->texture_size, range_protect_begin, range_protect_end, mem) != info->edge_hash;
+         }
+     }
+     current_info = info;
+@@ -815,6 +829,8 @@ void TextureCache::cache_and_bind_texture(const SceGxmTexture &gxm_texture, MemS
+         // protect after the read, a store in between is never trapped and the stale texture stays.
+         if (!info->use_hash) {
+             info->dirty = false;
++            // ANOM-089: taken before the read below, so a store in between only costs one extra upload
++            info->edge_hash = hash_texture_edges(gxm_texture, info->texture_size, range_protect_begin, range_protect_end, mem);
+             add_protect(mem, range_protect_begin, range_protect_end - range_protect_begin, MemPerm::ReadOnly, [info, texture_repr](Address, bool) {
+                 if (memcmp(&info->texture, &texture_repr, sizeof(SceGxmTexture)) == 0) {
+                     info->dirty = true;

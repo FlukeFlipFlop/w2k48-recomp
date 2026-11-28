@@ -1,0 +1,121 @@
+diff --git a/vita3k/renderer/src/vulkan/texture.cpp b/vita3k/renderer/src/vulkan/texture.cpp
+index 03a62f43..6853ab52 100644
+--- a/vita3k/renderer/src/vulkan/texture.cpp
++++ b/vita3k/renderer/src/vulkan/texture.cpp
+@@ -227,7 +227,7 @@ void VKTextureCache::prepare_staging_buffer(bool is_configure) {
+     // less than MAX_FRAMES_RENDERING frames ago and we have not yet waited for its fence
+     const bool need_wait = !use_previous_buffer
+         && is_frame_timestamp_in_flight(staging_buffer->frame_timestamp, state.frame_timestamp)
+-        && staging_buffer->scene_timestamp > last_waited_scene;
++        && (staging_buffer->scene_timestamp == current_scene_timestamp || staging_buffer->scene_timestamp > last_waited_scene);
+     const vk::Fence current_fence = context->next_fence;
+ 
+     if (need_wait) {
+@@ -287,8 +287,13 @@ void VKTextureCache::prepare_staging_buffer(bool is_configure) {
+ 
+         if (staging_buffer->buffer.size < current_texture->memory_needed) {
+             // we need to create a bigger buffer
+-            // destroy the previous one if there is, no need to defer destroy it as we know it is no longer being used
+-            staging_buffer->buffer.destroy();
++            if (staging_buffer->buffer.buffer) {
++                if (is_frame_timestamp_in_flight(staging_buffer->frame_timestamp, state.frame_timestamp)) {
++                    state.frame().destroy_queue.add_buffer(staging_buffer->buffer);
++                } else {
++                    staging_buffer->buffer.destroy();
++                }
++            }
+ 
+             staging_buffer->buffer.size = current_texture->memory_needed;
+             staging_buffer->buffer.init_buffer(vk::BufferUsageFlagBits::eTransferSrc, vkutil::vma_mapped_alloc);
+@@ -402,9 +407,9 @@ static uint32_t get_image_memory_upper_bound(const SceGxmTexture &gxm_texture, c
+     uint32_t height = std::max(next_power_of_two(gxm::get_height(gxm_texture)), 8U);
+ 
+     if (gxm_texture.texture_type() == SCE_GXM_TEXTURE_LINEAR_STRIDED) {
+-        const uint32_t bpp = (gxm::bits_per_pixel(base_format) + 7) / 8;
+-        // the max is to handle the case of P4 textures
+-        stride = std::max<uint32_t>(stride, gxm::get_stride_in_bytes(gxm_texture) / bpp);
++        const uint32_t bits = gxm::bits_per_pixel(base_format);
++        if (bits > 0)
++            stride = std::max<uint32_t>(stride, (gxm::get_stride_in_bytes(gxm_texture) * 8) / bits);
+     }
+ 
+     return ((stride * height) / vk::texelsPerBlock(vk_format)) * vk::blockSize(vk_format);
+@@ -536,7 +541,7 @@ void VKTextureCache::upload_texture_impl(SceGxmTextureBaseFormat base_format, ui
+         prepare_staging_buffer();
+ 
+     vkutil::Image &image = current_texture->texture;
+-    TextureStagingBuffer &staging_buffer = staging_buffers[staging_idx];
++    TextureStagingBuffer *staging_buffer = &staging_buffers[staging_idx];
+ 
+     if (face > 0)
+         face--;
+@@ -568,12 +573,46 @@ void VKTextureCache::upload_texture_impl(SceGxmTextureBaseFormat base_format, ui
+         upload_size = pixels_per_stride * height * bytes_per_pixel;
+     }
+ 
+-    if (staging_buffer.used_so_far + upload_size > staging_buffer.buffer.size) {
+-        LOG_ERROR("Staging buffer size left ({}) is too small for texture size {}!", staging_buffer.buffer.size - staging_buffer.used_so_far, upload_size);
+-        return;
++    if (staging_buffer->used_so_far + upload_size > staging_buffer->buffer.size) {
++        if (current_texture)
++            current_texture->memory_needed = std::max<uint32_t>(current_texture->memory_needed, static_cast<uint32_t>(upload_size));
++
++        auto safe_destroy_staging = [&](TextureStagingBuffer &stg) {
++            if (stg.buffer.buffer) {
++                if (is_frame_timestamp_in_flight(stg.frame_timestamp, state.frame_timestamp)) {
++                    state.frame().destroy_queue.add_buffer(stg.buffer);
++                } else {
++                    stg.buffer.destroy();
++                }
++            }
++        };
++
++        if (staging_buffer->used_so_far == 0) {
++            LOG_WARN("Resizing empty texture staging buffer {} from {} to {} for upload ({}x{}, stride={}, fmt=0x{:X})",
++                     staging_idx, staging_buffer->buffer.size, upload_size, width, height, pixels_per_stride, static_cast<unsigned>(base_format));
++            safe_destroy_staging(*staging_buffer);
++            staging_buffer->buffer.size = upload_size;
++            staging_buffer->buffer.init_buffer(vk::BufferUsageFlagBits::eTransferSrc, vkutil::vma_mapped_alloc);
++        } else {
++            is_texture_transfer_ready = false;
++            prepare_staging_buffer();
++            staging_buffer = &staging_buffers[staging_idx];
++            if (staging_buffer->buffer.size < upload_size) {
++                LOG_WARN("Resizing texture staging buffer {} from {} to {} for upload ({}x{}, stride={}, fmt=0x{:X})",
++                         staging_idx, staging_buffer->buffer.size, upload_size, width, height, pixels_per_stride, static_cast<unsigned>(base_format));
++                safe_destroy_staging(*staging_buffer);
++                staging_buffer->buffer.size = upload_size;
++                staging_buffer->buffer.init_buffer(vk::BufferUsageFlagBits::eTransferSrc, vkutil::vma_mapped_alloc);
++            }
++            if (staging_buffer->used_so_far + upload_size > staging_buffer->buffer.size) {
++                LOG_ERROR("Staging buffer size left ({}) is too small for texture size {}!",
++                          staging_buffer->buffer.size - staging_buffer->used_so_far, upload_size);
++                return;
++            }
++        }
+     }
+ 
+-    memcpy(static_cast<uint8_t *>(staging_buffer.buffer.mapped_data) + staging_buffer.used_so_far, text_data, upload_size);
++    memcpy(static_cast<uint8_t *>(staging_buffer->buffer.mapped_data) + staging_buffer->used_so_far, text_data, upload_size);
+ 
+     vk::ImageSubresourceLayers layer{
+         .aspectMask = vk::ImageAspectFlagBits::eColor,
+@@ -582,15 +621,15 @@ void VKTextureCache::upload_texture_impl(SceGxmTextureBaseFormat base_format, ui
+         .layerCount = 1
+     };
+     vk::BufferImageCopy region{
+-        .bufferOffset = staging_buffer.used_so_far,
++        .bufferOffset = staging_buffer->used_so_far,
+         .bufferRowLength = pixels_per_stride,
+         .bufferImageHeight = buffer_height,
+         .imageSubresource = layer,
+         .imageOffset = { 0, 0, 0 },
+         .imageExtent = { width, height, 1 }
+     };
+-    cmd_buffer.copyBufferToImage(staging_buffer.buffer.buffer, image.image, vk::ImageLayout::eTransferDstOptimal, region);
+-    staging_buffer.used_so_far += upload_size;
++    cmd_buffer.copyBufferToImage(staging_buffer->buffer.buffer, image.image, vk::ImageLayout::eTransferDstOptimal, region);
++    staging_buffer->used_so_far += upload_size;
+ }
+ 
+ void VKTextureCache::upload_done() {

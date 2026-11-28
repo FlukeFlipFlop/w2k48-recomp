@@ -1,0 +1,15 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 w2k48-recomp contributors
+
+# Launcher inside the Flatpak (/app/bin/w2k48). The game (eboot.elf and data/) is installed inside the app at
+# /app/share/w2k48-recomp/game, built from the user's own files.
+# Saves go to the host's ~/.local/share/w2k48-recomp/savedata (the one host directory the manifest grants,
+# read-write), so they survive removing or upgrading the app. Caches and logs stay in ~/.var/app/<id>/.
+# W2K48_GAME_DIR overrides the game dir (debugging).
+game=${W2K48_GAME_DIR:-/app/share/w2k48-recomp/game}
+if [ ! -f "$game/eboot.elf" ]; then
+    echo "w2k48: no game found: $game/eboot.elf is missing (the bundle was built without the game data?)." >&2
+    exit 2
+fi
+exec /app/bin/w2048-recomp-live --game-dir "$game" --savedata "$HOME/.local/share/w2k48-recomp/savedata" "$@"

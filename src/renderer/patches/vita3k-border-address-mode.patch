@@ -1,0 +1,30 @@
+diff --git a/vita3k/renderer/src/vulkan/gxm_to_vulkan.cpp b/vita3k/renderer/src/vulkan/gxm_to_vulkan.cpp
+index a7fd4fb8..9b526fb9 100644
+--- a/vita3k/renderer/src/vulkan/gxm_to_vulkan.cpp
++++ b/vita3k/renderer/src/vulkan/gxm_to_vulkan.cpp
+@@ -905,12 +905,22 @@ vk::SamplerAddressMode translate_address_mode(SceGxmTextureAddrMode src) {
+         return vk::SamplerAddressMode::eClampToEdge;
+     case SCE_GXM_TEXTURE_ADDR_MIRROR_CLAMP:
+         return vk::SamplerAddressMode::eMirrorClampToEdge;
++    /* The SDK states that the *_IGNORE_BORDER modes are the variants for textures that carry a
++     * border ring in their data, and that their *results* are identical to the plain modes
++     * (gxm/constants.h: "the results of address modes REPEAT and REPEAT_IGNORE_BORDER are
++     * identical ... similarly, CLAMP and CLAMP_IGNORE_BORDER"). They need no border colour and no
++     * approximation: the two that do are the ones that sample the border texels, and those live in
++     * the texture data, which the decode does not keep - clamping to the edge is the nearest
++     * defined result. So there is no warning to print here, and the port no longer floods the log
++     * with one per texture (WipEout 2048 sets CLAMP_IGNORE_BORDER on the ship's PVRTC textures). */
+     case SCE_GXM_TEXTURE_ADDR_REPEAT_IGNORE_BORDER:
+-    case SCE_GXM_TEXTURE_ADDR_CLAMP_FULL_BORDER:
++        return vk::SamplerAddressMode::eRepeat;
+     case SCE_GXM_TEXTURE_ADDR_CLAMP_IGNORE_BORDER:
++        return vk::SamplerAddressMode::eClampToEdge;
++    case SCE_GXM_TEXTURE_ADDR_CLAMP_FULL_BORDER:
++        return vk::SamplerAddressMode::eClampToBorder;
+     case SCE_GXM_TEXTURE_ADDR_CLAMP_HALF_BORDER:
+-        LOG_ERROR_ONCE("Unhandled border color address mode, texture will be corrupted. Please report it to the developers.");
+-        return (src == SCE_GXM_TEXTURE_ADDR_REPEAT_IGNORE_BORDER) ? vk::SamplerAddressMode::eRepeat : vk::SamplerAddressMode::eClampToBorder;
++        return vk::SamplerAddressMode::eClampToEdge;
+     default:
+         LOG_ERROR("Unknown address mode {}", log_hex(src));
+         return vk::SamplerAddressMode::eClampToEdge;

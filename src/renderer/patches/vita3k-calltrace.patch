@@ -1,0 +1,33 @@
+diff --git a/vita3k/modules/module_parent.cpp b/vita3k/modules/module_parent.cpp
+index 146cfe83..c5720eef 100644
+--- a/vita3k/modules/module_parent.cpp
++++ b/vita3k/modules/module_parent.cpp
+@@ -36,6 +36,8 @@
+ #include <util/log.h>
+ #include <util/string_utils.h>
+ 
++#include <cstdlib>
++#include <cstring>
+ #include <unordered_set>
+ 
+ static constexpr bool LOG_UNK_NIDS_ALWAYS = false;
+@@ -149,6 +151,19 @@ static void log_import_call(char emulation_level, uint32_t nid, SceUID thread_id
+ }
+ 
+ CallResult call_import(EmuEnvState &emuenv, CPUState &cpu, uint32_t nid, SceUID thread_id) {
++    /* W2048_TRACE_IMPORT_CALLS=<n>: the runtime's own trace (`src/runtime/main.c`) prints the same
++     * shape, so the two ordered lists can be diffed to find the first call on which this recompilation
++     * and the emulator disagree. NIDs rather than names here: `work/imports-eboot.csv` maps them. */
++    if (const char *const trace = std::getenv("W2048_TRACE_IMPORT_CALLS")) {
++        static long limit = -2;
++        static unsigned long long seen = 0;
++        if (limit == -2)
++            limit = std::atol(trace);
++        if (limit > 0 && ++seen <= static_cast<unsigned long long>(limit))
++            std::fprintf(stderr, "import 0x%llx nid=0x%08x r0=0x%08x r1=0x%08x r2=0x%08x r3=0x%08x lr=0x%08x\n",
++                         seen, nid, read_reg(cpu, 0), read_reg(cpu, 1), read_reg(cpu, 2),
++                         read_reg(cpu, 3), read_lr(cpu));
++    }
+     // HLE - call our C++ function
+     if (emuenv.kernel.debugger.watch_import_calls) {
+         const std::unordered_set<uint32_t> hle_nid_blacklist = {

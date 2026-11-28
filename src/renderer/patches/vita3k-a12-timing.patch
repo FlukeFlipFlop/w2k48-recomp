@@ -1,0 +1,73 @@
+diff --git a/vita3k/display/src/display.cpp b/vita3k/display/src/display.cpp
+index bd364d24..f781ffad 100644
+--- a/vita3k/display/src/display.cpp
++++ b/vita3k/display/src/display.cpp
+@@ -26,13 +26,31 @@
+ #include <renderer/state.h>
+ 
+ #include <chrono>
++#include <cstdlib>
+ #include <motion/functions.h>
+ #include <touch/functions.h>
+ 
+ // Code heavily influenced by PPSSSPP's SceDisplay.cpp
+ 
+-static constexpr int TARGET_FPS = 60;
+-static constexpr int64_t TARGET_MICRO_PER_FRAME = 1000000LL / TARGET_FPS;
++/* A12 EXPERIMENT ONLY (worker-1, docs/notes/a12-timing.md).
++ *
++ * This is the emulated display's refresh rate: the vblank thread below ticks `display.vblank_count`
++ * at it, and that counter is what the guest's vblank waits (sceDisplayWaitSetFrameBuf, the mode-1
++ * spin on sceDisplayGetVcount, and the engine's frame period) are paced against. It was hardcoded
++ * to 60 Hz, which makes the A12 question ("does the engine tolerate 120 Hz?") impossible to ask
++ * inside the emulator: the guest can never be made to run faster than the emulated display.
++ *
++ * VITA3K_A12_HZ overrides it for the experiment, so one build can run both arms (60 and 120) and
++ * nothing else in the emulator has to change. Unset (or invalid) behaves exactly as before.
++ */
++static int target_fps() {
++    static const int hz = [] {
++        const char* override_hz = getenv("VITA3K_A12_HZ");
++        const int parsed = override_hz != nullptr ? atoi(override_hz) : 0;
++        return (parsed > 0 && parsed <= 1000) ? parsed : 60;
++    }();
++    return hz;
++}
+ // how many cycles do we need to see before we start predicting the next frame
+ static constexpr int predict_threshold = 3;
+ static constexpr int max_expected_swapchain_size = 6;
+@@ -81,7 +99,8 @@ static void vblank_sync_thread(EmuEnvState &emuenv) {
+                 event->pulse_and_notify(VBLANK_EVENT_BIT, 0);
+         }
+         const auto time_ms = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+-        const auto time_left = TARGET_MICRO_PER_FRAME - (time_ms % TARGET_MICRO_PER_FRAME);
++        const int64_t micro_per_frame = 1000000LL / target_fps();
++        const auto time_left = micro_per_frame - (time_ms % micro_per_frame);
+         std::this_thread::sleep_for(std::chrono::microseconds(time_left));
+     }
+ }
+diff --git a/vita3k/renderer/src/vulkan/screen_renderer.cpp b/vita3k/renderer/src/vulkan/screen_renderer.cpp
+index 17165228..f7672ba2 100644
+--- a/vita3k/renderer/src/vulkan/screen_renderer.cpp
++++ b/vita3k/renderer/src/vulkan/screen_renderer.cpp
+@@ -216,6 +216,12 @@ bool ScreenRenderer::setup() {
+     // the only drawback for mailbox is that it draws more power, so maybe on a portable device use something else
+     // this one should always be available
+     present_mode = vk::PresentModeKHR::eImmediate;
++    // A12 EXPERIMENT (worker-1, docs/notes/a12-timing.md): the preference below picks Fifo on this
++    // NVIDIA/X11 setup, which throttles every present to the display's 60 Hz refresh. The experiment
++    // needs an "uncapped" arm, so W2048_V3K_IMMEDIATE_PRESENT=1 forces Immediate (Vulkan requires it
++    // to be supported). Unset (default) = the stock preference order below.
++    const bool w2048_force_immediate = std::getenv("W2048_V3K_IMMEDIATE_PRESENT") != nullptr && std::getenv("W2048_V3K_IMMEDIATE_PRESENT")[0] == '1';
++    if (!w2048_force_immediate) {
+     const auto present_modes = state.physical_device.getSurfacePresentModesKHR(surface);
+     for (const auto &mode : present_modes) {
+         if (mode == vk::PresentModeKHR::eMailbox) {
+@@ -233,6 +239,7 @@ bool ScreenRenderer::setup() {
+             present_mode = mode;
+         }
+     }
++    }
+     LOG_INFO("Present mode: {}", vk::to_string(present_mode));
+ 
+     create_render_pass();

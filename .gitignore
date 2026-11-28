@@ -1,0 +1,35 @@
+# --- All temporary files: native build, imported game (build/game), Flatpak state ---
+build/
+
+# --- The live renderer's cache (the imported game lives in build/game); never commit ---
+cache/
+
+# --- Python ---
+__pycache__/
+*.pyc
+*.pyo
+
+# --- Build artefacts ---
+*.o
+*.a
+*.so
+*.dylib
+
+# --- Generated sources ---
+tests/opcode-fuzz/generated_rules.h
+
+# --- The Flatpak bundle (configure.py keeps its state, manifest and downloads under build/flatpak) ---
+dist/
+
+# The user's own dumps and saves: never committed, wherever they are put inside the checkout
+roms/
+savedata/
+*.psarc
+*.self
+*.zip
+eboot.bin
+eboot_origin.bin
+*.elf
+
+# scratch output of the developer tools (their default output dir)
+/work/

@@ -1,0 +1,42 @@
+diff --git a/vita3k/renderer/src/shaders.cpp b/vita3k/renderer/src/shaders.cpp
+index 0b9942ee..ad2f2a83 100644
+--- a/vita3k/renderer/src/shaders.cpp
++++ b/vita3k/renderer/src/shaders.cpp
+@@ -27,6 +27,7 @@
+ #include <util/fs.h>
+ #include <util/log.h>
+ 
++#include <cstdlib>
+ #include <string>
+ #include <vector>
+ 
+@@ -254,17 +255,26 @@ static shader::GeneratedShader load_shader_generic(shader::Target target, const
+ 
+     LOG_INFO("Generating {} shader {} (inputs {})", shader_type_str, hash_text, inputs_hash_text);
+ 
+-    fs::create_directories(shaderlog_path);
++    // The shaderlog dump (.gxp and the disassembly/debug text) is opt-in: W2048_TRACE_SHADERLOG=1.
++    static const bool shaderlog_enabled = []() {
++        const char *v = std::getenv("W2048_TRACE_SHADERLOG");
++        return v && v[0] && std::string(v) != "0";
++    }();
+ 
+     auto shader_log_path = get_shaderlog_path("gxp");
+ 
+-    // Dump gxp binary
+-    fs_utils::dump_data(shader_log_path, &program, program.size);
++    if (shaderlog_enabled) {
++        fs::create_directories(shaderlog_path);
++        // Dump gxp binary
++        fs_utils::dump_data(shader_log_path, &program, program.size);
++    }
+     const auto write_data_with_ext = [&](const std::string &ext, const std::string &data) {
+         fs::path out_path;
+         if (ext == shader_type_str) {
+             out_path = shader_path;
+         } else {
++            if (!shaderlog_enabled)
++                return true;
+             out_path = shader_log_path;
+             out_path.replace_extension(ext);
+         }

@@ -1,0 +1,174 @@
+--- a/vita3k/renderer/include/renderer/shaders.h
++++ b/vita3k/renderer/include/renderer/shaders.h
+@@ -49,4 +49,10 @@
+ std::string get_shader_cache_key(const std::string &shader_version, const std::string &prog_hash_text, const std::string &inputs_hash_text);
+ std::string get_shader_cache_filename(const std::string &shader_version, const SceGxmProgram &program, shader::Target target, const FeatureState &features, const shader::Hints &hints, bool maskupdate, const char *ext);
+ 
++// Shader manifest recorder, opt-in via W2048_TRACE_SHADER_MANIFEST=<file> (docs/notes/renderer-port.md, "Shader manifest").
++bool manifest_enabled();
++void manifest_record_line(const std::string &line);
++// Records the V/F line for a Vulkan translation variant and returns its id ("" when disabled).
++std::string manifest_record_variant(const SceGxmProgram &program, bool maskupdate, const shader::Hints &hints, const char *tag);
++
+ } // namespace renderer
+--- a/vita3k/renderer/src/shaders.cpp
++++ b/vita3k/renderer/src/shaders.cpp
+@@ -28,6 +28,9 @@
+ #include <util/log.h>
+ 
+ #include <cstdlib>
++#include <fstream>
++#include <mutex>
++#include <set>
+ #include <string>
+ #include <vector>
+ 
+@@ -212,6 +215,102 @@
+     return fmt::format("{}.{}", get_shader_cache_key(shader_version, prog_hash_text, inputs_hash_text), ext);
+ }
+ 
++// ---- Shader manifest recorder (opt-in: W2048_TRACE_SHADER_MANIFEST=<file>) ----
++// Format "w2k48-shader-manifest 1", specified in docs/notes/renderer-port.md ("Shader manifest").
++// Factual metadata only: program sha256 + the feature-independent translation inputs + fixed-function state.
++namespace {
++struct ManifestSink {
++    std::mutex mutex;
++    std::ofstream out;
++    std::set<std::string> seen;
++    bool enabled = false;
++};
++
++ManifestSink &manifest_sink() {
++    static ManifestSink *sink = []() {
++        auto *s = new ManifestSink; // leaked on purpose: records come from worker threads until exit
++        const char *path = std::getenv("W2048_TRACE_SHADER_MANIFEST");
++        if (!path || !path[0])
++            return s;
++        const std::string header = "w2k48-shader-manifest 1";
++        const std::string version_line = fmt::format("shader-version {}", shader::CURRENT_VERSION);
++        const std::string target_line = "target spirv-vulkan";
++        bool have_header = false;
++        {
++            // an existing manifest is extended: reload its records so they stay deduplicated
++            std::ifstream in(path);
++            std::string line;
++            if (in && std::getline(in, line) && line == header) {
++                have_header = true;
++                std::getline(in, line);
++                if (line != version_line) {
++                    LOG_ERROR("W2048_TRACE_SHADER_MANIFEST: {} was recorded for another shader version ({}), not recording", path, line);
++                    return s;
++                }
++                std::getline(in, line);
++                while (std::getline(in, line))
++                    s->seen.insert(line);
++            }
++        }
++        if (have_header) {
++            s->out.open(path, std::ios::out | std::ios::app);
++        } else {
++            s->out.open(path, std::ios::out | std::ios::trunc);
++            if (s->out)
++                s->out << header << "\n" << version_line << "\n" << target_line << "\n";
++        }
++        s->enabled = static_cast<bool>(s->out);
++        if (!s->enabled)
++            LOG_ERROR("W2048_TRACE_SHADER_MANIFEST: cannot open {}", path);
++        return s;
++    }();
++    return *sink;
++}
++} // namespace
++
++bool manifest_enabled() {
++    return manifest_sink().enabled;
++}
++
++void manifest_record_line(const std::string &line) {
++    ManifestSink &s = manifest_sink();
++    if (!s.enabled)
++        return;
++    std::lock_guard<std::mutex> lock(s.mutex);
++    if (s.seen.insert(line).second) {
++        s.out << line << "\n";
++        s.out.flush();
++    }
++}
++
++std::string manifest_record_variant(const SceGxmProgram &program, bool maskupdate, const shader::Hints &hints, const char *tag) {
++    if (!manifest_enabled())
++        return {};
++    const bool is_frag = program.is_fragment();
++    std::string body = fmt::format("{} {} {} {}", is_frag ? 'F' : 'V', hex_string(get_shader_hash(program)), (tag && tag[0]) ? tag : "-", maskupdate ? 1 : 0);
++    auto tex_list = [](const SceGxmTextureFormat *t) {
++        std::string s;
++        for (int i = 0; i < SCE_GXM_MAX_TEXTURE_UNITS; ++i)
++            s += fmt::format("{}{:x}", i ? "," : "", static_cast<uint32_t>(t[i]));
++        return s;
++    };
++    if (is_frag) {
++        body += fmt::format(" {:x} {}", static_cast<uint32_t>(hints.color_format), tex_list(hints.fragment_textures));
++    } else {
++        body += " " + tex_list(hints.vertex_textures);
++        std::string attrs;
++        if (hints.attributes) {
++            for (const SceGxmVertexAttribute &a : *hints.attributes)
++                attrs += fmt::format("{}{:x}:{:x}:{:x}:{:x}:{:x}", attrs.empty() ? "" : ",", a.streamIndex, a.offset, static_cast<uint32_t>(a.format), a.componentCount, a.regIndex);
++        }
++        body += " " + (attrs.empty() ? std::string("-") : attrs);
++    }
++    // the id is a feature-independent name for the variant (the inputs hash also covers the host GPU features)
++    const std::string id = hex_string(sha256(body.data(), body.size())).substr(0, 16);
++    manifest_record_line(fmt::format("{} {} {}", body[0], id, body.substr(2)));
++    return id;
++}
++
+ template <typename R>
+ static R load_shader_generic(const fs::path &shader_path) {
+     std::size_t read_size = 0;
+@@ -228,6 +327,10 @@
+ }
+ 
+ static shader::GeneratedShader load_shader_generic(shader::Target target, const SceGxmProgram &program, const FeatureState &features, const shader::Hints &hints, bool maskupdate, const fs::path &shader_cache_path, const fs::path &shaderlog_path, const char *shader_type_str, const std::string &shader_version, bool shader_cache) {
++    if (target == shader::Target::SpirVVulkan && manifest_enabled()) {
++        const size_t dash = shader_version.find('-');
++        manifest_record_variant(program, maskupdate, hints, dash == std::string::npos ? "" : shader_version.c_str() + dash + 1);
++    }
+     const std::string hash_text = hex_string(get_shader_hash(program));
+     const std::string inputs_hash_text = hex_string(get_shader_inputs_hash(target, program, features, hints, maskupdate));
+     // Set Shader Hash with Version and Translation Inputs
+--- a/vita3k/renderer/src/vulkan/pipeline_cache.cpp
++++ b/vita3k/renderer/src/vulkan/pipeline_cache.cpp
+@@ -1351,6 +1351,32 @@
+         recipe.frag_has_no_output = static_cast<bool>(gxm_fragment_shader->program_flags & SCE_GXM_PROGRAM_FLAG_OUTPUT_UNDEFINED);
+         recipe.is_maskupdate = fragment_program_gxm.is_maskupdate;
+ 
++        if (renderer::manifest_enabled()) {
++            // shader manifest (W2048_TRACE_SHADER_MANIFEST): the recipe's state descriptors, referencing the
++            // feature-independent variant ids. attribute_infos (derived from the GXP analysis), the inputs/lookup
++            // hashes (they cover host GPU features) and the attribute list (it is part of the vertex variant) are left out.
++            const bool is_masked_frag = hints.masked_framebuffer_fetch;
++            const std::string vid = renderer::manifest_record_variant(*vertex_program_gxm.program.get(mem), fragment_program_gxm.is_maskupdate, hints, "");
++            const std::string fid = renderer::manifest_record_variant(*gxm_fragment_shader, fragment_program_gxm.is_maskupdate, hints, is_masked_frag ? "masked-fetch1" : "");
++            const auto &rk = recipe.render_pass_key;
++            const auto &b = recipe.blending;
++            std::string streams;
++            for (const auto &st : recipe.streams)
++                streams += fmt::format("{}{:x}:{:x}", streams.empty() ? "" : ",", st.stride, st.indexSource);
++            std::string rec;
++            for (uint8_t byte : recipe.record_data)
++                rec += fmt::format("{:02x}", byte);
++            renderer::manifest_record_line(fmt::format(
++                "P {:016x} {} {} {:x} {:x},{},{},{},{} {:x},{:x},{:x},{:x},{:x},{:x},{:x},{:x} {:x},{:x} {}{}{}{} {} {}",
++                pipeline_key, vid, fid, recipe.primitive,
++                static_cast<uint32_t>(rk.format), rk.force_load ? 1 : 0, rk.force_store ? 1 : 0, rk.is_color_transient ? 1 : 0, rk.no_color ? 1 : 0,
++                static_cast<uint32_t>(b.blendEnable), static_cast<uint32_t>(b.srcColorBlendFactor), static_cast<uint32_t>(b.dstColorBlendFactor),
++                static_cast<uint32_t>(b.colorBlendOp), static_cast<uint32_t>(b.srcAlphaBlendFactor), static_cast<uint32_t>(b.dstAlphaBlendFactor),
++                static_cast<uint32_t>(b.alphaBlendOp), static_cast<uint32_t>(b.colorWriteMask),
++                recipe.vert_texture_count, recipe.frag_texture_count,
++                recipe.is_frag_color_used ? 1 : 0, recipe.has_no_effect ? 1 : 0, recipe.frag_has_no_output ? 1 : 0, recipe.is_maskupdate ? 1 : 0,
++                streams.empty() ? std::string("-") : streams, rec));
++        }
+         pipeline_recipes[pipeline_key] = std::move(recipe);
+     }
+ 

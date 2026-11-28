@@ -1,0 +1,85 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 w2k48-recomp contributors
+
+# Flatpak manifest TEMPLATE. Do not run flatpak-builder on this file directly: `python3 configure.py` fills the double-underscore tokens (app id, checkout path, content keys, game inputs, ffmpeg zip + sha256, stage)
+# into build/flatpak/<app-id>.yml and prints the one build command. The app id is the variable APP_ID at the top
+# of configure.py (a placeholder; rename this file with it).
+#
+# No source is copied or cloned by flatpak-builder: the work tree and each --game input are mounted READ-ONLY at their own
+# path in the build sandbox (build-args --filesystem=<path>:ro), so a build needs no commit and no 4.5 GB copy. A mount is
+# invisible to flatpak-builder's module cache, so each module carries a content key in its env (configure.py computes it):
+# a changed tree or changed game input invalidates the modules that read it.
+app-id: __APP_ID__
+runtime: org.freedesktop.Platform
+runtime-version: '25.08'
+sdk: org.freedesktop.Sdk
+sdk-extensions:
+  - org.freedesktop.Sdk.Extension.llvm21
+command: w2k48
+finish-args:
+  - --device=dri
+  - --socket=wayland
+  - --socket=fallback-x11
+  - --share=ipc
+  - --socket=pulseaudio
+  - --device=input                                   # gamepads (flatpak >= 1.15.6; older: --device=all)
+  # The game (eboot.elf + data/) is inside the app, built from the user's own files: the bundle is personal,
+  # never share it. The one host directory the app sees is the user's save directory (read-write), so saves
+  # survive removing or upgrading the app and are shared with a native build.
+  - --filesystem=xdg-data/w2k48-recomp/savedata:create
+  # No --share=network. The user may enable it: flatpak override --user --share=network __APP_ID__
+build-options:
+  append-path: /usr/lib/sdk/llvm21/bin
+  append-ld-library-path: /usr/lib/sdk/llvm21/lib
+modules:
+  # 1. The game import (about 1 min plus the data extraction). Builds src/importer, a small tool made of a few Vita3K
+  # sources, reads the user's inputs, writes /app/share/w2k48-recomp/game/{eboot.elf,data}, and FAILS HERE - before the
+  # translation - on a wrong game version, a missing patch or DLC, or a damaged data file (data/eboot.sha256 and
+  # game-data.sha256). Nothing is written to the mounted tree or the inputs.
+  - name: w2048-import
+    buildsystem: simple
+    build-options:
+      build-args:
+__MOUNTS__
+      env:
+        W2K48_INPUT_KEY: __IMPORT_KEY__
+        PYTHONDONTWRITEBYTECODE: "1"
+    build-commands:
+      - |
+        set -e
+        cmake -S __CK__/src/importer -B imp-build -G Ninja -DCMAKE_BUILD_TYPE=Release -DVITA3K_DIR=__CK__/third_party/Vita3K
+        cmake --build imp-build
+        python3 -I -B __CK__/tools/setup_game.py --tool "$PWD/imp-build/w2k48-import" --out /app/share/w2k48-recomp/game --work "$PWD/imp-work" --game __GAME_ARGS__
+  # 2. The translation: the decrypted eboot from step 1 -> C -> the native binary (about 50 minutes at --jobs 4). Only the
+  # project's own small sources are copied from the read-only mount (the Makefile builds in-tree under build/); Vita3K
+  # is copied too, because its prepare step applies our patches to it.
+  - name: w2048
+    buildsystem: simple
+    build-options:
+      build-args:
+        - --filesystem=__CK__:ro
+      env:
+        CXX: clang++
+        CMAKE_TOOLCHAIN_FILE: /run/build/w2048/w2048-toolchain.cmake
+        W2048_STAGE: __STAGE__                       # port = stop after externals + renderer port; full = translation + install
+        W2K48_TREE_KEY: __TREE_KEY__
+        W2K48_SRC: __CK__
+        W2K48_FFMPEG_ZIP: __FFMPEG_ZIP__
+        W2K48_FFMPEG_SHA256: __FFMPEG_SHA256__
+        PYTHONDONTWRITEBYTECODE: "1"
+    sources:
+      - type: file
+        path: __CK__/packaging/flatpak/build.sh
+      - type: file
+        path: __CK__/packaging/flatpak/w2048-toolchain.cmake
+    build-commands:
+      - bash build.sh
+  # 3. The launcher and the AppStream metainfo (version from git describe, `.dirty` on an uncommitted tree).
+  - name: w2k48-launcher
+    buildsystem: simple
+    build-options:
+      build-args:
+        - --filesystem=__CK__:ro
+    build-commands:
+      - install -Dm755 __CK__/packaging/flatpak/w2k48 /app/bin/w2k48
+      - install -Dm644 __CK__/build/flatpak/__APP_ID__.metainfo.xml /app/share/metainfo/__APP_ID__.metainfo.xml

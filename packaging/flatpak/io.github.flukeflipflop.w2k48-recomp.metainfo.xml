@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<!-- Copyright (C) 2026 w2k48-recomp contributors -->
+<!-- TEMPLATE: configure.py fills __APP_ID__, __VERSION__ and __DATE__ (from `git describe` on the built commit) into
+     build/flatpak/ and the manifest installs that copy, so `flatpak info` shows the version. -->
+<component type="console-application">
+  <id>__APP_ID__</id>
+  <name>w2k48-recomp</name>
+  <summary>Native recompilation of WipEout 2048, built from your own game files</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>GPL-3.0-or-later</project_license>
+  <description>
+    <p>A static recompilation of WipEout 2048 (PS Vita) into a native Linux program. This bundle is built on your
+    machine from your own game files and contains them: it is personal and must not be shared.</p>
+  </description>
+  <provides>
+    <binary>w2k48</binary>
+  </provides>
+  <releases>
+    <release version="__VERSION__" date="__DATE__"/>
+  </releases>
+</component>

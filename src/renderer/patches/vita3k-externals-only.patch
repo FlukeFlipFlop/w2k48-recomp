@@ -1,0 +1,15 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 3cc00cea..d2f5bc20 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -168,5 +168,10 @@ if(CMAKE_GENERATOR MATCHES "Visual Studio" AND (CMAKE_C_COMPILER_ID MATCHES "MSV
+ endif()
+ 
+ add_subdirectory(external)
++# w2048-recomp: the renderer port and the walker need only the externals (SDL3, fmt, glslang, ...), not the
++# emulator, which needs Qt6. Configure with -DW2048_EXTERNALS_ONLY=ON to stop here.
++if(W2048_EXTERNALS_ONLY)
++	return()
++endif()
+ add_subdirectory(vita3k)
+ add_subdirectory(tools/gen-modules)

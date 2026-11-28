@@ -1,0 +1,118 @@
+diff --git a/vita3k/renderer/include/renderer/functions.h b/vita3k/renderer/include/renderer/functions.h
+index 502fcc60..bd0d2665 100644
+--- a/vita3k/renderer/include/renderer/functions.h
++++ b/vita3k/renderer/include/renderer/functions.h
+@@ -208,7 +208,7 @@ void resolve_z_order_compressed_texture(SceGxmTextureBaseFormat fmt, void *dest,
+  *
+  * \return Size of source taken.
+  */
+-uint32_t decompress_compressed_texture(SceGxmTextureBaseFormat fmt, void *dest, const void *data, const uint32_t width, const uint32_t height);
++uint32_t decompress_compressed_texture(SceGxmTextureBaseFormat fmt, void *dest, const void *data, const uint32_t width, const uint32_t height, const bool block_linear = false);
+ 
+ /**
+  * \brief Decompresses all the blocks of a block compressed texture and stores the resulting pixels in 'image'.
+diff --git a/vita3k/renderer/include/renderer/pvrt-dec.h b/vita3k/renderer/include/renderer/pvrt-dec.h
+index 5c4a2682..0e28ac02 100644
+--- a/vita3k/renderer/include/renderer/pvrt-dec.h
++++ b/vita3k/renderer/include/renderer/pvrt-dec.h
+@@ -42,7 +42,7 @@ namespace pvr {
+ /// <param name="doPvrtType">Signifies whether the data is PVRTC-I or PVRTC-II</param>
+ /// <param name="outResultImage">The decompressed texture data</param>
+ /// <returns>Return the amount of data that was decompressed.</returns>
+-uint32_t PVRTDecompressPVRTC(const void *compressedData, uint32_t do2bitMode, uint32_t xDim, uint32_t yDim, uint32_t doPvrtType, uint8_t *outResultImage);
++uint32_t PVRTDecompressPVRTC(const void *compressedData, uint32_t do2bitMode, uint32_t xDim, uint32_t yDim, uint32_t doPvrtType, uint8_t *outResultImage, bool blockLinear = false);
+ 
+ /// <summary>Decompresses ETC to RGBA 8888.</summary>
+ /// <param name="srcData">The ETC texture data to decompress</param>
+diff --git a/vita3k/renderer/src/texture/format.cpp b/vita3k/renderer/src/texture/format.cpp
+index 50704085..1dd6563b 100644
+--- a/vita3k/renderer/src/texture/format.cpp
++++ b/vita3k/renderer/src/texture/format.cpp
+@@ -115,7 +115,11 @@ void resolve_z_order_compressed_texture(SceGxmTextureBaseFormat fmt, void *dest,
+             static_cast<std::uint8_t *>(dest), block_size);
+ }
+ 
+-uint32_t decompress_compressed_texture(SceGxmTextureBaseFormat fmt, void *dest, const void *data, const uint32_t width, const uint32_t height) {
++/* `block_linear`: the compressed blocks are in image order, not Z-order - a LINEAR_STRIDED GXM
++ * texture. BCN is unaffected by the flag (its blocks are read row-major already and a swizzled
++ * one is resolved before it gets here); PVRTC needs it, because its decoder walks the source with
++ * `TwiddleUV` and had no other mode. */
++uint32_t decompress_compressed_texture(SceGxmTextureBaseFormat fmt, void *dest, const void *data, const uint32_t width, const uint32_t height, const bool block_linear) {
+     uint8_t format_id = 0;
+ 
+     switch (fmt) {
+@@ -156,8 +160,17 @@ uint32_t decompress_compressed_texture(SceGxmTextureBaseFormat fmt, void *dest,
+             static_cast<uint32_t *>(dest), format_id);
+         return (((width + 3) / 4) * ((height + 3) / 4) * ((format_id != 1 && format_id != 4 && format_id != 5) ? 16 : 8));
+     } else if ((fmt >= SCE_GXM_TEXTURE_BASE_FORMAT_PVRT2BPP) && (fmt <= SCE_GXM_TEXTURE_BASE_FORMAT_PVRTII4BPP)) {
++        /* `W2048_TRACE_PVRT=1`: every PVRTC decode, with the block order it was given. The fix for
++         * LINEAR_STRIDED changed a replayed frame not at all, so the first question is whether this
++         * path runs for the textures a draw samples - a decoder that is never entered cannot be the
++         * artifact, however wrong it is. */
++        static const bool trace_pvrt = std::getenv("W2048_TRACE_PVRT") != nullptr;
++        if (trace_pvrt) {
++            std::fprintf(stderr, "pvrtc: decode 0x%08x %ux%u block_linear=%d\n",
++                         static_cast<unsigned>(fmt), width, height, block_linear ? 1 : 0);
++        }
+         pvr::PVRTDecompressPVRTC(data, (fmt == SCE_GXM_TEXTURE_BASE_FORMAT_PVRT2BPP) || (fmt == SCE_GXM_TEXTURE_BASE_FORMAT_PVRTII2BPP), width, height,
+-            (fmt == SCE_GXM_TEXTURE_BASE_FORMAT_PVRTII2BPP) || (fmt == SCE_GXM_TEXTURE_BASE_FORMAT_PVRTII4BPP), static_cast<uint8_t *>(dest));
++            (fmt == SCE_GXM_TEXTURE_BASE_FORMAT_PVRTII2BPP) || (fmt == SCE_GXM_TEXTURE_BASE_FORMAT_PVRTII4BPP), static_cast<uint8_t *>(dest), block_linear);
+ 
+         const bool is_2bpp = (fmt == SCE_GXM_TEXTURE_BASE_FORMAT_PVRT2BPP) || (fmt == SCE_GXM_TEXTURE_BASE_FORMAT_PVRTII2BPP);
+ 
+diff --git a/vita3k/renderer/src/texture/pvrt-dec.cpp b/vita3k/renderer/src/texture/pvrt-dec.cpp
+index f2f3fa2f..b1fd15d4 100644
+--- a/vita3k/renderer/src/texture/pvrt-dec.cpp
++++ b/vita3k/renderer/src/texture/pvrt-dec.cpp
+@@ -728,7 +728,10 @@ static void mapDecompressedData(Pixel32 *pOutput, int width, const Pixel32 *pWor
+         }
+     }
+ }
+-static int pvrtcDecompress(const uint8_t *pCompressedData, Pixel32 *pDecompressedData, uint32_t ui32Width, uint32_t ui32Height, uint8_t ui8Bpp, uint32_t uiII) {
++/* `block_linear`: the words are stored row-major instead of Z-ordered. GXM textures of type
++ * LINEAR_STRIDED carry their blocks in image order (`get_stride_in_bytes` says how many per row),
++ * and reading them through `TwiddleUV` produced the banded false colour the world pass showed. */
++static int pvrtcDecompress(const uint8_t *pCompressedData, Pixel32 *pDecompressedData, uint32_t ui32Width, uint32_t ui32Height, uint8_t ui8Bpp, uint32_t uiII, bool block_linear) {
+     uint32_t ui32WordWidth = 4;
+     uint32_t ui32WordHeight = 4;
+     if (ui8Bpp == 2) {
+@@ -760,12 +763,15 @@ static int pvrtcDecompress(const uint8_t *pCompressedData, Pixel32 *pDecompresse
+             indices.S[1] = wrapWordIndex(i32NumYWords, wordY + 1);
+ 
+             // Work out the offsets into the twiddle structs, multiply by two as there are two members per word.
+-            uint32_t WordOffsets[4] = {
+-                TwiddleUV(i32NumXWords, i32NumYWords, indices.P[0], indices.P[1]) * 2,
+-                TwiddleUV(i32NumXWords, i32NumYWords, indices.Q[0], indices.Q[1]) * 2,
+-                TwiddleUV(i32NumXWords, i32NumYWords, indices.R[0], indices.R[1]) * 2,
+-                TwiddleUV(i32NumXWords, i32NumYWords, indices.S[0], indices.S[1]) * 2,
+-            };
++            uint32_t WordOffsets[4] = { 0, 0, 0, 0 };
++            const int *corners[4] = { indices.P, indices.Q, indices.R, indices.S };
++            for (int corner = 0; corner < 4; corner++) {
++                const int word_x = corners[corner][0];
++                const int word_y = corners[corner][1];
++                WordOffsets[corner] = (block_linear
++                    ? (word_y * static_cast<uint32_t>(i32NumXWords) + word_x)
++                    : TwiddleUV(i32NumXWords, i32NumYWords, word_x, word_y)) * 2;
++            }
+ 
+             // Access individual elements to fill out PVRTCWord
+             PVRTCWord P, Q, R, S;
+@@ -789,7 +795,7 @@ static int pvrtcDecompress(const uint8_t *pCompressedData, Pixel32 *pDecompresse
+     return ui32Width * ui32Height / static_cast<uint32_t>(ui32WordWidth / 2);
+ }
+ 
+-uint32_t PVRTDecompressPVRTC(const void *pCompressedData, uint32_t Do2bitMode, uint32_t XDim, uint32_t YDim, uint32_t DoPvrtType, uint8_t *pResultImage) {
++uint32_t PVRTDecompressPVRTC(const void *pCompressedData, uint32_t Do2bitMode, uint32_t XDim, uint32_t YDim, uint32_t DoPvrtType, uint8_t *pResultImage, bool block_linear) {
+     // Cast the output buffer to a Pixel32 pointer.
+     Pixel32 *pDecompressedData = (Pixel32 *)pResultImage;
+     std::vector<Pixel32> pTempDataVector;
+@@ -805,7 +811,7 @@ uint32_t PVRTDecompressPVRTC(const void *pCompressedData, uint32_t Do2bitMode, u
+     }
+ 
+     // Decompress the surface.
+-    int retval = pvrtcDecompress(reinterpret_cast<const uint8_t *>(pCompressedData), pDecompressedData, XTrueDim, YTrueDim, (Do2bitMode == 1 ? 2 : 4), DoPvrtType);
++    int retval = pvrtcDecompress(reinterpret_cast<const uint8_t *>(pCompressedData), pDecompressedData, XTrueDim, YTrueDim, (Do2bitMode == 1 ? 2 : 4), DoPvrtType, block_linear);
+ 
+     // If the dimensions were too small, then copy the new buffer back into the output buffer.
+     if ((XTrueDim != XDim) || (YTrueDim != YDim)) {

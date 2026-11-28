@@ -1,0 +1,72 @@
+diff --git a/vita3k/renderer/include/renderer/vulkan/surface_cache.h b/vita3k/renderer/include/renderer/vulkan/surface_cache.h
+index 5e406189..04d19f91 100644
+--- a/vita3k/renderer/include/renderer/vulkan/surface_cache.h
++++ b/vita3k/renderer/include/renderer/vulkan/surface_cache.h
+@@ -23,6 +23,7 @@
+ #include <util/containers.h>
+ #include <vkutil/objects.h>
+ 
++#include <atomic>
+ #include <optional>
+ 
+ struct SwsContext;
+@@ -104,7 +105,7 @@ struct ColorSurfaceCacheInfo : public SurfaceCacheInfo {
+     std::unique_ptr<vkutil::Buffer> copy_buffer;
+ 
+     // pointer shared with the memory trap indicating if this surface sync is needed
+-    std::shared_ptr<bool> need_surface_sync;
++    std::shared_ptr<std::atomic<bool>> need_surface_sync;
+ 
+     // pointer to decoder used for surface sync (if necessary)
+     SwsContext *sws_context = nullptr;
+@@ -115,7 +116,7 @@ struct ColorSurfaceCacheInfo : public SurfaceCacheInfo {
+     // only for double buffer, do we need to sync the two views?
+     bool need_buffer_sync = false;
+ 
+-    std::shared_ptr<bool> dirty = std::make_shared<bool>(false);
++    std::shared_ptr<std::atomic<bool>> dirty = std::make_shared<std::atomic<bool>>(false);
+ 
+     ColorSurfaceCacheInfo() = default;
+     ~ColorSurfaceCacheInfo();
+diff --git a/vita3k/renderer/src/vulkan/surface_cache.cpp b/vita3k/renderer/src/vulkan/surface_cache.cpp
+index 7708fe47..b9cfc3d5 100644
+--- a/vita3k/renderer/src/vulkan/surface_cache.cpp
++++ b/vita3k/renderer/src/vulkan/surface_cache.cpp
+@@ -145,9 +145,9 @@ static void protect_surface(MemState &mem, ColorSurfaceCacheInfo &info) {
+     // Use MemPerm::None to trap both reads and writes for surfaces that support sync,
+     // MemPerm::ReadOnly to trap only writes for other surfaces
+     MemPerm perm = trap_reads ? MemPerm::None : MemPerm::ReadOnly;
+-    std::shared_ptr<bool> need_sync = trap_reads ? info.need_surface_sync : nullptr;
++    std::shared_ptr<std::atomic<bool>> need_sync = trap_reads ? info.need_surface_sync : nullptr;
+     // Don't track dirty for small surfaces to avoid false positives from unrelated writes
+-    std::shared_ptr<bool> dirty = small_surface ? nullptr : info.dirty;
++    std::shared_ptr<std::atomic<bool>> dirty = small_surface ? nullptr : info.dirty;
+ 
+     add_protect(mem, addr_start, addr_end - addr_start, perm,
+         [dirty, need_sync](Address, bool write) {
+@@ -358,9 +358,12 @@ SurfaceRetrieveResult VKSurfaceCache::retrieve_color_surface_for_framebuffer(Mem
+         } else {
+             color_surface_queue.set_as_mru(&info);
+ 
+-            if (info.data && *info.dirty)
+-                protect_surface(mem, info);
++            // clear the flag before re-protecting: a guest write after the protect then sets it again
++            // (the async submit thread runs this while the guest thread keeps writing)
++            const bool was_dirty = info.data && *info.dirty;
+             *info.dirty = false;
++            if (was_dirty)
++                protect_surface(mem, info);
+ 
+             last_written_surface = &info;
+ 
+@@ -460,8 +463,8 @@ SurfaceRetrieveResult VKSurfaceCache::retrieve_color_surface_for_framebuffer(Mem
+ 
+     last_written_surface = &info_added;
+     info_added.need_surface_sync.reset();
+-    info_added.need_surface_sync = std::make_shared<bool>(false);
+-    info_added.dirty = std::make_shared<bool>(false);
++    info_added.need_surface_sync = std::make_shared<std::atomic<bool>>(false);
++    info_added.dirty = std::make_shared<std::atomic<bool>>(false);
+ 
+     // we only support surface sync of linear surfaces for now
+     if (!can_mprotect_mapped_memory) {

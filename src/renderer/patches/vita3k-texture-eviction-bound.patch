@@ -1,0 +1,149 @@
+diff --git a/vita3k/renderer/include/renderer/texture_cache.h b/vita3k/renderer/include/renderer/texture_cache.h
+index cae6fdd4..ff5f5cb2 100644
+--- a/vita3k/renderer/include/renderer/texture_cache.h
++++ b/vita3k/renderer/include/renderer/texture_cache.h
+@@ -153,6 +153,10 @@ public:
+ 
+     virtual void configure_sampler(size_t index, const SceGxmTexture &texture, bool no_linear) {}
+ 
++    // check if a texture or sampler slot is actively bound to a graphics pipeline stage
++    virtual bool is_texture_bound(int index) const { return false; }
++    virtual bool is_sampler_bound(int index) const { return false; }
++
+     void upload_texture(const SceGxmTexture &gxm_texture, MemState &mem);
+     void cache_and_bind_texture(const SceGxmTexture &gxm_texture, MemState &mem);
+ 
+diff --git a/vita3k/renderer/include/renderer/vulkan/surface_cache.h b/vita3k/renderer/include/renderer/vulkan/surface_cache.h
+index 04d19f91..7b024a31 100644
+--- a/vita3k/renderer/include/renderer/vulkan/surface_cache.h
++++ b/vita3k/renderer/include/renderer/vulkan/surface_cache.h
+@@ -81,7 +81,7 @@ struct ColorSurfaceCacheInfo : public SurfaceCacheInfo {
+     uint16_t original_width;
+     uint16_t original_height;
+     uint32_t stride_bytes;
+-    uint64_t last_frame_rendered;
++    uint64_t last_frame_rendered = 0;
+     uint32_t instance_id = 0;
+     uint32_t created_frame = 0;
+ 
+@@ -139,6 +139,7 @@ struct DepthStencilSurfaceCacheInfo : public SurfaceCacheInfo {
+     int32_t memory_height;
+     // stride in samples
+     uint32_t stride_samples;
++    uint64_t last_frame_rendered = 0;
+     SceGxmMultisampleMode multisample_mode;
+ 
+     // used when reading from this depth stencil in a shader with texture viewport enabled
+diff --git a/vita3k/renderer/include/renderer/vulkan/types.h b/vita3k/renderer/include/renderer/vulkan/types.h
+index 0383fae4..19eb3115 100644
+--- a/vita3k/renderer/include/renderer/vulkan/types.h
++++ b/vita3k/renderer/include/renderer/vulkan/types.h
+@@ -83,6 +83,9 @@ struct VKTextureCache : public TextureCache {
+ 
+     void configure_sampler(size_t index, const SceGxmTexture &texture, bool no_linear) override;
+ 
++    bool is_texture_bound(int index) const override;
++    bool is_sampler_bound(int index) const override;
++
+     void import_configure_impl(SceGxmTextureBaseFormat base_format, uint32_t width, uint32_t height, bool is_srgb, uint16_t nb_components, uint16_t mipcount, bool swap_rb) override;
+ 
+     vk::Sampler get_retrieved_sampler() const {
+diff --git a/vita3k/renderer/src/texture/cache.cpp b/vita3k/renderer/src/texture/cache.cpp
+index 51bb6a4e..76d198cb 100644
+--- a/vita3k/renderer/src/texture/cache.cpp
++++ b/vita3k/renderer/src/texture/cache.cpp
+@@ -704,8 +704,10 @@ void TextureCache::cache_and_bind_texture(const SceGxmTexture &gxm_texture, MemS
+     TextureCacheInfo *info;
+     if (cached_gxm_texture_index == -1) {
+         // Texture not found in cache.
+-        // get the least recently used texture, which info_list_head points to
+-        info = texture_queue.get_lru();
++        // get the least recently used texture, skipping any texture currently bound to active pipeline units
++        info = texture_queue.get_lru_matching([this](const TextureCacheInfo *candidate) {
++            return !is_texture_bound(candidate->index);
++        });
+         index = info->index;
+         if (info->texture_size > 0) {
+             // Cache is full.
+@@ -907,8 +909,10 @@ int TextureCache::cache_and_bind_sampler(const SceGxmTexture &gxm_texture, bool
+         return last_bound_sampler_index;
+     }
+ 
+-    // we didn't find a matching sampler, create a new one
+-    SamplerCacheInfo *info = sampler_queue.get_lru();
++    // we didn't find a matching sampler, create a new one (skipping actively bound samplers)
++    SamplerCacheInfo *info = sampler_queue.get_lru_matching([this](const SamplerCacheInfo *candidate) {
++        return !is_sampler_bound(candidate->index);
++    });
+     if (info->value != 0) {
+         // the compact representation can never be 0, so we can erase the previous value
+         sampler_lookup.erase(info->value);
+diff --git a/vita3k/renderer/src/vulkan/texture.cpp b/vita3k/renderer/src/vulkan/texture.cpp
+index bdd1403b..6d74db95 100644
+--- a/vita3k/renderer/src/vulkan/texture.cpp
++++ b/vita3k/renderer/src/vulkan/texture.cpp
+@@ -868,4 +868,38 @@ void VKTextureCache::import_configure_impl(SceGxmTextureBaseFormat base_format,
+     prepare_staging_buffer(true);
+ }
+ 
++bool VKTextureCache::is_texture_bound(int index) const {
++    if (index < 0 || static_cast<size_t>(index) >= textures.size())
++        return false;
++    const vk::ImageView view = textures[index].texture.view;
++    if (!view)
++        return false;
++    const auto *context = reinterpret_cast<const VKContext *>(state.context);
++    if (!context)
++        return false;
++    for (size_t i = 0; i < SCE_GXM_MAX_TEXTURE_UNITS; i++) {
++        if (context->fragment_textures[i].imageView == view ||
++            context->vertex_textures[i].imageView == view)
++            return true;
++    }
++    return false;
++}
++
++bool VKTextureCache::is_sampler_bound(int index) const {
++    if (index < 0 || static_cast<size_t>(index) >= samplers.size())
++        return false;
++    const vk::Sampler sampler = samplers[index];
++    if (!sampler)
++        return false;
++    const auto *context = reinterpret_cast<const VKContext *>(state.context);
++    if (!context)
++        return false;
++    for (size_t i = 0; i < SCE_GXM_MAX_TEXTURE_UNITS; i++) {
++        if (context->fragment_textures[i].sampler == sampler ||
++            context->vertex_textures[i].sampler == sampler)
++            return true;
++    }
++    return false;
++}
++
+ } // namespace renderer::vulkan
+diff --git a/vita3k/util/include/util/containers.h b/vita3k/util/include/util/containers.h
+index f257c127..fa310160 100644
+--- a/vita3k/util/include/util/containers.h
++++ b/vita3k/util/include/util/containers.h
+@@ -67,6 +67,21 @@ struct Queue {
+         return &head->prev->content;
+     }
+ 
++    // get the least recently used element matching a predicate
++    template <typename Predicate>
++    T *get_lru_matching(Predicate &&pred) {
++        const size_t count = items.size();
++        for (size_t i = 0; i < count; i++) {
++            Item<T> *candidate = head->prev;
++            if (pred(&candidate->content)) {
++                return &candidate->content;
++            }
++            // Candidate does not match (e.g. actively bound). Promote to MRU and check next LRU.
++            set_as_mru(&candidate->content);
++        }
++        return &head->prev->content;
++    }
++
+     // set an element as the most recently used
+     void set_as_mru(T *ptr) {
+         // get the item from a pointer to its content

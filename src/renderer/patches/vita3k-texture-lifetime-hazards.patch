@@ -1,0 +1,100 @@
+diff --git a/vita3k/renderer/src/vulkan/scene.cpp b/vita3k/renderer/src/vulkan/scene.cpp
+index 2c8c57b5..a408bb2e 100644
+--- a/vita3k/renderer/src/vulkan/scene.cpp
++++ b/vita3k/renderer/src/vulkan/scene.cpp
+@@ -564,7 +564,8 @@ static void draw_bind_descriptors(VKContext &context, MemState &mem) {
+                 .dstArrayElement = 0,
+                 .descriptorType = vk::DescriptorType::eCombinedImageSampler,
+             };
+-            write_descrs[i].setImageInfo(context.vertex_textures[i].sampler ? context.vertex_textures[i] : default_image_info);
++            const bool valid_tex = context.vertex_textures[i].sampler && context.vertex_textures[i].imageView;
++            write_descrs[i].setImageInfo(valid_tex ? context.vertex_textures[i] : default_image_info);
+         }
+         state.device.updateDescriptorSets(vertex_textures_count, write_descrs.data(), 0, nullptr);
+     }
+@@ -578,7 +579,8 @@ static void draw_bind_descriptors(VKContext &context, MemState &mem) {
+                 .dstArrayElement = 0,
+                 .descriptorType = vk::DescriptorType::eCombinedImageSampler,
+             };
+-            write_descrs[i].setImageInfo(context.fragment_textures[i].sampler ? context.fragment_textures[i] : default_image_info);
++            const bool valid_tex = context.fragment_textures[i].sampler && context.fragment_textures[i].imageView;
++            write_descrs[i].setImageInfo(valid_tex ? context.fragment_textures[i] : default_image_info);
+         }
+         state.device.updateDescriptorSets(fragment_texture_count, write_descrs.data(), 0, nullptr);
+     }
+diff --git a/vita3k/renderer/src/vulkan/texture.cpp b/vita3k/renderer/src/vulkan/texture.cpp
+index 6853ab52..5c9a6dd7 100644
+--- a/vita3k/renderer/src/vulkan/texture.cpp
++++ b/vita3k/renderer/src/vulkan/texture.cpp
+@@ -449,8 +449,22 @@ void VKTextureCache::configure_texture(const SceGxmTexture &gxm_texture) {
+ 
+     // In case the cache is full, no need to put the previous image in the destroy queue
+     // because of texture importation, we must be careful when destroying an image
+-    if (image.image)
++    if (image.image) {
++        auto *context = reinterpret_cast<VKContext *>(state.context);
++        if (context) {
++            for (size_t u = 0; u < SCE_GXM_MAX_TEXTURE_UNITS; ++u) {
++                if (context->fragment_textures[u].imageView == image.view) {
++                    LOG_ERROR("[texture-hazard] Evicting VkImage {:p} / View {:p} while STILL BOUND to fragment_textures[{}]! Replacing with {}x{}",
++                              static_cast<void*>(image.image), static_cast<void*>(image.view), u, width, height);
++                }
++                if (context->vertex_textures[u].imageView == image.view) {
++                    LOG_ERROR("[texture-hazard] Evicting VkImage {:p} / View {:p} while STILL BOUND to vertex_textures[{}]! Replacing with {}x{}",
++                              static_cast<void*>(image.image), static_cast<void*>(image.view), u, width, height);
++                }
++            }
++        }
+         state.frame().destroy_queue.add_image(image);
++    }
+ 
+     // manually initialize the image
+     image.width = width;
+@@ -651,8 +665,21 @@ void VKTextureCache::upload_done() {
+ void VKTextureCache::configure_sampler(size_t index, const SceGxmTexture &texture, bool no_linear) {
+     vk::Sampler &sampler = samplers[index];
+     if (sampler) {
+-        // the previous one has not been used for a while, we can destroy it
+-        state.device.destroy(sampler);
++        auto *context = reinterpret_cast<VKContext *>(state.context);
++        if (context) {
++            for (size_t u = 0; u < SCE_GXM_MAX_TEXTURE_UNITS; ++u) {
++                if (context->fragment_textures[u].sampler == sampler) {
++                    LOG_ERROR("[sampler-hazard] Replacing sampler {:p} (slot {}) while STILL BOUND to fragment_textures[{}]!",
++                              static_cast<void*>(sampler), index, u);
++                }
++                if (context->vertex_textures[u].sampler == sampler) {
++                    LOG_ERROR("[sampler-hazard] Replacing sampler {:p} (slot {}) while STILL BOUND to vertex_textures[{}]!",
++                              static_cast<void*>(sampler), index, u);
++                }
++            }
++        }
++        // Defer destruction safely rather than immediate synchronous device destroy
++        state.frame().destroy_queue.add(sampler);
+     }
+ 
+     // linear strided textures use the mag filter as the min filter too
+@@ -734,8 +761,22 @@ void VKTextureCache::import_configure_impl(SceGxmTextureBaseFormat base_format,
+     vkutil::Image &image = current_texture->texture;
+     // In case the cache is full, no need to put the previous image in the destroy queue
+     // because of texture importation, we must be careful when destroying an image
+-    if (image.image)
++    if (image.image) {
++        auto *context = reinterpret_cast<VKContext *>(state.context);
++        if (context) {
++            for (size_t u = 0; u < SCE_GXM_MAX_TEXTURE_UNITS; ++u) {
++                if (context->fragment_textures[u].imageView == image.view) {
++                    LOG_ERROR("[texture-hazard] Evicting VkImage {:p} / View {:p} while STILL BOUND to fragment_textures[{}]! Replacing with {}x{}",
++                              static_cast<void*>(image.image), static_cast<void*>(image.view), u, width, height);
++                }
++                if (context->vertex_textures[u].imageView == image.view) {
++                    LOG_ERROR("[texture-hazard] Evicting VkImage {:p} / View {:p} while STILL BOUND to vertex_textures[{}]! Replacing with {}x{}",
++                              static_cast<void*>(image.image), static_cast<void*>(image.view), u, width, height);
++                }
++            }
++        }
+         state.frame().destroy_queue.add_image(image);
++    }
+ 
+     vk::Format vk_format = texture::translate_format(base_format);
+     if (is_srgb)

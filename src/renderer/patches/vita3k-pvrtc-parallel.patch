@@ -1,0 +1,412 @@
+PVRTC decoder: persistent worker pool for big textures (W2048_PVRT_THREADS=1 restores one thread), direct 4bpp block decoder
+(pvrtcDecodeBlock4, target_clones avx2/sse4.1/default on x86-64 Linux), twiddle axis tables, division-free word wrap.
+W2048_PVRT_GENERIC=1 selects the original per-block decoder. Output byte-identical to the original (checked by a differential test against the original decoder).
+Applies on top of vita3k-pvrtc-linear-stride.patch.
+
+diff --git a/vita3k/renderer/src/texture/pvrt-dec.cpp b/vita3k/renderer/src/texture/pvrt-dec.cpp
+index b1fd15d4..04c0ebd9 100644
+--- a/vita3k/renderer/src/texture/pvrt-dec.cpp
++++ b/vita3k/renderer/src/texture/pvrt-dec.cpp
+@@ -34,9 +34,14 @@
+ //!\cond NO_DOXYGEN
+ 
+ #include <algorithm>
++#include <atomic>
+ #include <cassert>
++#include <condition_variable>
+ #include <cstdlib>
+ #include <cstring>
++#include <functional>
++#include <mutex>
++#include <thread>
+ #include <vector>
+ 
+ #include <renderer/pvrt-dec.h>
+@@ -654,8 +659,11 @@ static void pvrtcGetDecompressedPixels(const PVRTCWord &P, const PVRTCWord &Q, c
+     }
+ }
+ 
++// (word + numWords) % numWords for word in [-numWords, 2 * numWords) without the division, which
++// was the hottest instruction of the decoder (eight per 4x4 block).
+ static uint32_t wrapWordIndex(uint32_t numWords, int word) {
+-    return ((word + numWords) % numWords);
++    const int n = static_cast<int>(numWords);
++    return static_cast<uint32_t>(word < 0 ? word + n : (word >= n ? word - n : word));
+ }
+ 
+ static bool isPowerOf2(uint32_t input) {
+@@ -669,7 +677,7 @@ static bool isPowerOf2(uint32_t input) {
+     return ((input | minus1) == (input ^ minus1));
+ }
+ 
+-static uint32_t TwiddleUV(uint32_t XSize, uint32_t YSize, uint32_t XPos, uint32_t YPos) {
++[[maybe_unused]] static uint32_t TwiddleUV(uint32_t XSize, uint32_t YSize, uint32_t XPos, uint32_t YPos) {
+     // Initially assume X is the larger size.
+     uint32_t MinDimension = XSize;
+     uint32_t MaxValue = YPos;
+@@ -728,6 +736,285 @@ static void mapDecompressedData(Pixel32 *pOutput, int width, const Pixel32 *pWor
+         }
+     }
+ }
++
++/* Fast PVRTC 4bpp block decoder. Bit-identical to pvrtcGetDecompressedPixels + mapDecompressedData
++ * for ui8Bpp == 4 (checked by the pvrt_diff test on random data and on captured race textures).
++ * The generic path unpacks all 16 modulation cells of each of the four words and runs the full
++ * interpolation for 32 colours, though the 16 output pixels read only the centre 2x2 cells of each
++ * word (cell [x + 2][y + 2], which lies in the centre quarter, so the hard-transition rules apply to
++ * every pixel); here each pixel reads its own two bits and computes its colour directly. */
++typedef int32_t PVRV4 __attribute__((vector_size(16)));
++
++static inline PVRV4 pvrV4(int32_t r, int32_t g, int32_t b, int32_t a) {
++    return PVRV4{ r, g, b, a };
++}
++
++static inline PVRV4 pvrV4(const Pixel32 &c) {
++    return PVRV4{ c.red, c.green, c.blue, c.alpha };
++}
++
++static inline PVRV4 pvrV4(const Pixel128S &c) {
++    return PVRV4{ c.red, c.green, c.blue, c.alpha };
++}
++
++// Lane multiplies are pmulld on SSE4.1 and a shuffle sequence on baseline x86-64, which was the
++// decoder's hottest code: let the loader pick a clone for the CPU on x86-64 Linux.
++#if defined(__x86_64__) && defined(__linux__) && defined(__GNUC__)
++__attribute__((target_clones("avx2", "sse4.1", "default")))
++#endif
++static void pvrtcDecodeBlock4(const PVRTCWord &P, const PVRTCWord &Q, const PVRTCWord &R, const PVRTCWord &S, Pixel32 *pColorData, uint32_t uiII) {
++    const PVRTCWord *const words[4] = { &P, &Q, &R, &S };
++    const bool hard = uiII && (P.u32ColorData & (1u << 15)) != 0;
++
++    // Endpoint colours of the four words as (r, g, b, a) lanes.
++    PVRV4 cA[4], cB[4];
++    for (int w = 0; w < 4; w++) {
++        cA[w] = pvrV4(getColorA(words[w]->u32ColorData, uiII));
++        cB[w] = pvrV4(getColorB(words[w]->u32ColorData, uiII));
++    }
++
++    // Expanded colours and palette, only needed when the hard-transition rules select them.
++    Pixel128S expA[4], expB[4];
++    Pixel128S paletteSet[4][16];
++    bool expandedBuilt = false;
++    bool paletteBuilt = false;
++
++    // 5 -> 8 bit expansion of an interpolated sum: (res >> 6) + (res >> 1), alpha (res >> 4) + res.
++    const PVRV4 shiftLo = pvrV4(6, 6, 6, 4);
++    const PVRV4 shiftHi = pvrV4(1, 1, 1, 0);
++
++    // Without the hard-transition bit (most blocks) the modulation is a table lookup, and the
++    // block needs neither the expanded colours nor the palette: branch-free, so random modulation
++    // bits do not cost mispredictions.
++    if (!hard) {
++        static const int32_t modTable[2][4] = { { 0, 3, 5, 8 }, { 0, 4, 14, 8 } };
++        const int32_t *const wordTable[4] = { modTable[P.u32ColorData & 1u], modTable[Q.u32ColorData & 1u], modTable[R.u32ColorData & 1u], modTable[S.u32ColorData & 1u] };
++        for (int yo = 0; yo < 4; yo++) {
++            const PVRV4 hPA = 4 * cA[0] + yo * (cA[1] - cA[0]);
++            const PVRV4 hRA = 4 * cA[2] + yo * (cA[3] - cA[2]);
++            const PVRV4 hPB = 4 * cB[0] + yo * (cB[1] - cB[0]);
++            const PVRV4 hRB = 4 * cB[2] + yo * (cB[3] - cB[2]);
++            const PVRV4 dA = hRA - hPA;
++            const PVRV4 dB = hRB - hPB;
++            for (int xo = 0; xo < 4; xo++) {
++                const int r = xo + 2;
++                const int c = yo + 2;
++                const int wordIndex = (r >= 4 ? 2 : 0) + (c >= 4 ? 1 : 0);
++                const int yw = r - (r >= 4 ? 4 : 0);
++                const int xw = c - (c >= 4 ? 4 : 0);
++                const uint32_t bits = (words[wordIndex]->u32ModulationData >> (2 * (yw * 4 + xw))) & 3u;
++                int32_t mod = wordTable[wordIndex][bits];
++                const int32_t punch = mod > 10;
++                mod -= punch * 10;
++                const PVRV4 sumA = 4 * hPA + xo * dA;
++                const PVRV4 sumB = 4 * hPB + xo * dB;
++                const PVRV4 colorA = (sumA >> shiftLo) + (sumA >> shiftHi);
++                const PVRV4 colorB = (sumB >> shiftLo) + (sumB >> shiftHi);
++                PVRV4 result = (colorA * (8 - mod) + colorB * mod) >> 3;
++                result[3] *= 1 - punch;
++                Pixel32 &out = pColorData[yo + xo * 4];
++                out.red = static_cast<uint8_t>(result[0]);
++                out.green = static_cast<uint8_t>(result[1]);
++                out.blue = static_cast<uint8_t>(result[2]);
++                out.alpha = static_cast<uint8_t>(result[3]);
++            }
++        }
++        return;
++    }
++
++    for (int yo = 0; yo < 4; yo++) {
++        // Left and right edge of the bilinear upscale for this row: hP = 4P + y (Q - P), hR = 4R + y (S - R).
++        const PVRV4 hPA = 4 * cA[0] + yo * (cA[1] - cA[0]);
++        const PVRV4 hRA = 4 * cA[2] + yo * (cA[3] - cA[2]);
++        const PVRV4 hPB = 4 * cB[0] + yo * (cB[1] - cB[0]);
++        const PVRV4 hRB = 4 * cB[2] + yo * (cB[3] - cB[2]);
++        const PVRV4 dA = hRA - hPA;
++        const PVRV4 dB = hRB - hPB;
++
++        for (int xo = 0; xo < 4; xo++) {
++            // The cell read is [row xo + 2][column yo + 2] of the 8x8 word grid.
++            const int r = xo + 2;
++            const int c = yo + 2;
++            const int wordIndex = (r >= 4 ? 2 : 0) + (c >= 4 ? 1 : 0);
++            const int yw = r - (r >= 4 ? 4 : 0);
++            const int xw = c - (c >= 4 ? 4 : 0);
++            const PVRTCWord &word = *words[wordIndex];
++            const uint32_t bits = (word.u32ModulationData >> (2 * (yw * 4 + xw))) & 3u;
++
++            int32_t mod;
++            if (word.u32ColorData & 1u) {
++                mod = hard ? static_cast<int32_t>(bits) + 30 : (bits == 1 ? 4 : (bits == 2 ? 14 : (bits == 3 ? 8 : 0)));
++            } else {
++                mod = static_cast<int32_t>(bits) * 3;
++                if (mod > 3)
++                    mod -= 1;
++                if (hard)
++                    mod += 20;
++            }
++
++            const int pixelIndex = yo * 4 + xo;
++            PVRV4 result;
++            bool usePalette = false;
++            bool punchthroughAlpha = false;
++            int base = -1; // word whose expanded colours replace the interpolated ones
++
++            if (mod >= 30) {
++                usePalette = true;
++                mod -= 30;
++            } else if (mod >= 20) {
++                if (xo < 2)
++                    base = (yo < 2) ? 0 : 1;
++                else
++                    base = (yo < 2) ? 2 : 3;
++                mod -= 20;
++            } else if (mod > 10) {
++                punchthroughAlpha = true;
++                mod -= 10;
++            }
++
++            if (usePalette || base >= 0) {
++                if (!expandedBuilt) {
++                    for (int w = 0; w < 4; w++)
++                        getColorABExpanded(words[w]->u32ColorData, expA[w], expB[w], 4);
++                    expandedBuilt = true;
++                }
++            }
++
++            if (usePalette) {
++                if (!paletteBuilt) {
++                    pvrtcBuildPalette(expA[0], expB[0], expA[1], expB[1], expA[2], expB[2], expA[3], expB[3], paletteSet);
++                    paletteBuilt = true;
++                }
++                result = pvrV4(paletteSet[mod][pixelIndex]);
++            } else {
++                PVRV4 colorA, colorB;
++                if (base >= 0) {
++                    colorA = pvrV4(expA[base]);
++                    colorB = pvrV4(expB[base]);
++                } else {
++                    // result = 4 * hP + x * (hR - hP), then the expansion.
++                    const PVRV4 sumA = 4 * hPA + xo * dA;
++                    const PVRV4 sumB = 4 * hPB + xo * dB;
++                    colorA = (sumA >> shiftLo) + (sumA >> shiftHi);
++                    colorB = (sumB >> shiftLo) + (sumB >> shiftHi);
++                }
++                result = (colorA * (8 - mod) + colorB * mod) >> 3;
++                if (punchthroughAlpha)
++                    result[3] = 0;
++            }
++
++            Pixel32 &out = pColorData[yo + xo * 4];
++            out.red = static_cast<uint8_t>(result[0]);
++            out.green = static_cast<uint8_t>(result[1]);
++            out.blue = static_cast<uint8_t>(result[2]);
++            out.alpha = static_cast<uint8_t>(result[3]);
++        }
++    }
++}
++
++/* Position of a word in the twiddled order, as TwiddleUV: the low bits of both coordinates are
++ * interleaved (y in the even bits, x in the odd bits) up to the smaller dimension, the remaining
++ * high bits of the larger coordinate follow. It splits into an x part and a y part that add up
++ * (the bit sets are disjoint), so a table per axis replaces the per-word loop. */
++static void buildTwiddleAxes(uint32_t xSize, uint32_t ySize, std::vector<uint32_t> &tx, std::vector<uint32_t> &ty) {
++    const uint32_t minDim = std::min(xSize, ySize);
++    uint32_t shiftCount = 0;
++    while ((1u << shiftCount) < minDim)
++        shiftCount++;
++    tx.assign(xSize, 0);
++    ty.assign(ySize, 0);
++    const auto spread = [&](uint32_t v) {
++        uint32_t out = 0;
++        for (uint32_t bit = 0; bit < shiftCount; bit++)
++            out |= ((v >> bit) & 1u) << (2 * bit);
++        return out;
++    };
++    for (uint32_t x = 0; x < xSize; x++) {
++        tx[x] = spread(x) << 1;
++        if (ySize < xSize)
++            tx[x] |= (x >> shiftCount) << (2 * shiftCount);
++    }
++    for (uint32_t y = 0; y < ySize; y++) {
++        ty[y] = spread(y);
++        if (!(ySize < xSize))
++            ty[y] |= (y >> shiftCount) << (2 * shiftCount);
++    }
++}
++
++/* A persistent worker pool for the row-parallel decode. A texture's decode used to start and join
++ * up to 7 threads of its own (about 12% of the stack samples of a slow race frame). The pool is
++ * leaked on purpose: its threads are parked on a condition variable until the process exits. One
++ * job runs at a time (the decoder is called from the thread that binds textures). */
++class DecodePool {
++public:
++    explicit DecodePool(unsigned workers) {
++        for (unsigned i = 0; i < workers; i++)
++            std::thread([this] { loop(); }).detach();
++    }
++
++    // Run fn(chunk) for chunk in [0, chunks) on the pool plus the calling thread.
++    template <typename Fn>
++    void run(int chunks, Fn &&fn) {
++        std::lock_guard<std::mutex> job_guard(job_mutex);
++        std::function<void(int)> wrapped = fn;
++        {
++            std::lock_guard<std::mutex> lock(mutex);
++            job = &wrapped;
++            job_chunks = chunks;
++            next_chunk.store(0);
++            active = 0;
++            generation++;
++        }
++        wake.notify_all();
++        drain(wrapped, chunks);
++        std::unique_lock<std::mutex> lock(mutex);
++        done.wait(lock, [this] { return active == 0; });
++        job = nullptr;
++    }
++
++private:
++    void drain(const std::function<void(int)> &fn, int chunks) {
++        for (;;) {
++            const int chunk = next_chunk.fetch_add(1);
++            if (chunk >= chunks)
++                return;
++            fn(chunk);
++        }
++    }
++
++    void loop() {
++        uint64_t seen = 0;
++        for (;;) {
++            const std::function<void(int)> *fn;
++            int chunks;
++            {
++                std::unique_lock<std::mutex> lock(mutex);
++                wake.wait(lock, [&] { return job != nullptr && generation != seen; });
++                seen = generation;
++                fn = job;
++                chunks = job_chunks;
++                active++;
++            }
++            drain(*fn, chunks);
++            {
++                std::lock_guard<std::mutex> lock(mutex);
++                active--;
++            }
++            done.notify_all();
++        }
++    }
++
++    std::mutex job_mutex;
++    std::mutex mutex;
++    std::condition_variable wake;
++    std::condition_variable done;
++    const std::function<void(int)> *job = nullptr;
++    int job_chunks = 0;
++    std::atomic<int> next_chunk{ 0 };
++    int active = 0;
++    uint64_t generation = 0;
++};
++
+ /* `block_linear`: the words are stored row-major instead of Z-ordered. GXM textures of type
+  * LINEAR_STRIDED carry their blocks in image order (`get_stride_in_bytes` says how many per row),
+  * and reading them through `TwiddleUV` produced the banded false colour the world pass showed. */
+@@ -745,12 +1032,22 @@ static int pvrtcDecompress(const uint8_t *pCompressedData, Pixel32 *pDecompresse
+     int i32NumXWords = static_cast<int>(ui32Width / ui32WordWidth);
+     int i32NumYWords = static_cast<int>(ui32Height / ui32WordHeight);
+ 
+-    // Structs used for decompression
++    // Decode the word rows [rowBegin, rowEnd). Every iteration reads only the compressed data and
++    // writes pixels no other iteration writes (a word row's iteration fills the lower half of word
++    // row wordY and the upper half of row wordY + 1, wrapped), so row ranges can run on separate
++    // threads, each with its own scratch.
++    // `W2048_PVRT_GENERIC=1`: the original per-block decoder for 4bpp as well, to bisect a texture difference.
++    static const bool useGenericBlock = std::getenv("W2048_PVRT_GENERIC") != nullptr;
++    std::vector<uint32_t> twiddleX, twiddleY;
++    if (!block_linear)
++        buildTwiddleAxes(static_cast<uint32_t>(i32NumXWords), static_cast<uint32_t>(i32NumYWords), twiddleX, twiddleY);
++
++    const auto decodeRows = [&](int rowBegin, int rowEnd) {
+     PVRTCWordIndices indices;
+     std::vector<Pixel32> pPixels(ui32WordWidth * ui32WordHeight);
+ 
+     // For each row of words
+-    for (int wordY = -1; wordY < i32NumYWords - 1; wordY++) {
++    for (int wordY = rowBegin; wordY < rowEnd; wordY++) {
+         // for each column of words
+         for (int wordX = -1; wordX < i32NumXWords - 1; wordX++) {
+             indices.P[0] = wrapWordIndex(i32NumXWords, wordX);
+@@ -770,7 +1067,7 @@ static int pvrtcDecompress(const uint8_t *pCompressedData, Pixel32 *pDecompresse
+                 const int word_y = corners[corner][1];
+                 WordOffsets[corner] = (block_linear
+                     ? (word_y * static_cast<uint32_t>(i32NumXWords) + word_x)
+-                    : TwiddleUV(i32NumXWords, i32NumYWords, word_x, word_y)) * 2;
++                    : (twiddleX[word_x] + twiddleY[word_y])) * 2;
+             }
+ 
+             // Access individual elements to fill out PVRTCWord
+@@ -785,11 +1082,44 @@ static int pvrtcDecompress(const uint8_t *pCompressedData, Pixel32 *pDecompresse
+             S.u32ModulationData = static_cast<uint32_t>(pWordMembers[WordOffsets[3]]);
+ 
+             // assemble 4 words into struct to get decompressed pixels from
+-            pvrtcGetDecompressedPixels(P, Q, R, S, pPixels.data(), ui8Bpp, uiII);
++            if (ui8Bpp == 4 && !useGenericBlock)
++                pvrtcDecodeBlock4(P, Q, R, S, pPixels.data(), uiII);
++            else
++                pvrtcGetDecompressedPixels(P, Q, R, S, pPixels.data(), ui8Bpp, uiII);
+             mapDecompressedData(pOutData, ui32Width, pPixels.data(), indices, ui8Bpp);
+ 
+         } // for each word
+     } // for each row of words
++    };
++
++    // A 1024x1024 texture takes ~34 ms and a 2048x2048 one ~140 ms with the generic single-threaded
++    // decoder, on the thread that is binding the texture (every first use of a big texture was a
++    // visible hitch), so the big ones are split by word rows over a persistent worker pool.
++    // `W2048_PVRT_THREADS=1` is the single-threaded decoder.
++    static const unsigned decode_threads = [] {
++        const char *const env = std::getenv("W2048_PVRT_THREADS");
++        if (env != nullptr && env[0] != '\0') {
++            const long value = std::strtol(env, nullptr, 10);
++            return static_cast<unsigned>(value < 1 ? 1 : (value > 64 ? 64 : value));
++        }
++        const unsigned hardware = std::thread::hardware_concurrency();
++        return hardware < 2 ? 1u : (hardware > 8 ? 8u : hardware);
++    }();
++    static DecodePool *const pool = decode_threads > 1 ? new DecodePool(decode_threads - 1) : nullptr;
++    const int firstRow = -1;
++    const int lastRow = i32NumYWords - 1;
++    const int rowCount = lastRow - firstRow;
++    if (pool != nullptr && static_cast<uint64_t>(ui32Width) * ui32Height >= 65536u && rowCount >= 16) {
++        // Chunks of a few word rows, handed out dynamically so a slow chunk does not stall the rest.
++        const int chunkRows = std::max(1, rowCount / static_cast<int>(decode_threads * 4));
++        const int chunks = (rowCount + chunkRows - 1) / chunkRows;
++        pool->run(chunks, [&](int chunk) {
++            const int begin = firstRow + chunk * chunkRows;
++            decodeRows(begin, std::min(lastRow, begin + chunkRows));
++        });
++    } else {
++        decodeRows(firstRow, lastRow);
++    }
+ 
+     // Return the data size
+     return ui32Width * ui32Height / static_cast<uint32_t>(ui32WordWidth / 2);

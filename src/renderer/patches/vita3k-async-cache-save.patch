@@ -1,0 +1,196 @@
+diff --git a/vita3k/renderer/include/renderer/vulkan/pipeline_cache.h b/vita3k/renderer/include/renderer/vulkan/pipeline_cache.h
+index 276c5d22..4e391b59 100644
+--- a/vita3k/renderer/include/renderer/vulkan/pipeline_cache.h
++++ b/vita3k/renderer/include/renderer/vulkan/pipeline_cache.h
+@@ -27,6 +27,7 @@
+ #include <limits>
+ #include <map>
+ #include <set>
++#include <chrono>
+ #include <thread>
+ #include <vector>
+ 
+@@ -146,9 +147,23 @@ private:
+     vk::Pipeline compile_pipeline(SceGxmPrimitiveType type, vk::RenderPass render_pass, const SceGxmVertexProgram &vertex_program_gxm, const SceGxmFragmentProgram &fragment_program_gxm, const GxmRecordState &record, const shader::Hints &hints, MemState &mem, uint64_t pipeline_key = 0);
+     vk::Pipeline compile_pipeline_from_recipe(const PipelineRecipe &recipe);
+ 
+-    void save_pipeline_recipes();
++    // serialises the recipes into a buffer (so the file can be written off the calling thread)
++    std::vector<uint8_t> serialize_pipeline_recipes();
+     void read_pipeline_recipes();
+ 
++    // the cache files are written by a background thread from a snapshot taken on the caller:
++    // 26 MB of pipeline data twice per race start stalled the guest for ~170 ms
++    struct JoiningThread {
++        std::thread thread;
++        ~JoiningThread() {
++            if (thread.joinable())
++                thread.join();
++        }
++    } save_thread;
++    size_t last_saved_pipelines = SIZE_MAX;
++    size_t last_saved_recipes = SIZE_MAX;
++    void join_save_thread();
++
+ public:
+     // if not 0, next time the pipeline cache should be saved (in seconds since epoch)
+     uint64_t next_pipeline_cache_save = std::numeric_limits<uint64_t>::max();
+diff --git a/vita3k/renderer/src/vulkan/pipeline_cache.cpp b/vita3k/renderer/src/vulkan/pipeline_cache.cpp
+index 270dcdaa..659db9aa 100644
+--- a/vita3k/renderer/src/vulkan/pipeline_cache.cpp
++++ b/vita3k/renderer/src/vulkan/pipeline_cache.cpp
+@@ -412,7 +412,21 @@ void PipelineCache::read_pipeline_cache() {
+     read_pipeline_recipes();
+ }
+ 
++void PipelineCache::join_save_thread() {
++    if (save_thread.thread.joinable())
++        save_thread.thread.join();
++}
++
+ void PipelineCache::save_pipeline_cache() {
++    // nothing new since the last save: the files on disk are already right
++    if (last_saved_pipelines == pipelines.size() && last_saved_recipes == pipeline_recipes.size())
++        return;
++
++    const auto t0 = std::chrono::steady_clock::now();
++
++    // a save still in flight must finish before the next snapshot is written over it
++    join_save_thread();
++
+     // first save the shader hashes
+     // do a copy for thread safety
+     std::vector<ShadersHash> shader_cache_copy;
+@@ -420,55 +434,77 @@ void PipelineCache::save_pipeline_cache() {
+         std::lock_guard<std::mutex> guard(shaders_mutex);
+         shader_cache_copy = state.shaders_cache_hashs;
+     }
+-    renderer::save_shaders_cache_hashs(state, shader_cache_copy);
+ 
+-    save_pipeline_recipes();
++    std::vector<uint8_t> recipes_data = serialize_pipeline_recipes();
++    std::vector<uint8_t> pipeline_data = state.device.getPipelineCacheData(pipeline_cache);
+ 
+-    const std::vector<uint8_t> pipeline_data = state.device.getPipelineCacheData(pipeline_cache);
+-    if (pipeline_data.empty())
+-        return;
++    std::vector<uint64_t> pipeline_hashes;
++    pipeline_hashes.reserve(pipelines.size());
++    for (auto &[hash, _] : pipelines)
++        pipeline_hashes.push_back(hash);
++
++    last_saved_pipelines = pipelines.size();
++    last_saved_recipes = pipeline_recipes.size();
+ 
++    const std::string recipe_name = fmt::format("pipeline-recipes-vk{}.dat", shader::CURRENT_VERSION);
+     const std::string pipeline_cache_name = fmt::format("pipeline-cache-vk{}.dat", shader::CURRENT_VERSION);
+-    const fs::path path = state.shaders_path / pipeline_cache_name;
++    const fs::path recipe_path = state.shaders_path / recipe_name;
++    const fs::path cache_path = state.shaders_path / pipeline_cache_name;
++
++    LOG_INFO("Saving pipeline cache ({} pipelines, {} recipes, {} bytes) in the background, snapshot took {:.1f} ms",
++        pipeline_hashes.size(), recipes_data.empty() ? 0 : pipeline_recipes.size(), pipeline_data.size(),
++        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
++
++    save_thread.thread = std::thread([this, shader_cache_copy = std::move(shader_cache_copy), recipes_data = std::move(recipes_data),
++                                  pipeline_data = std::move(pipeline_data), pipeline_hashes = std::move(pipeline_hashes),
++                                  recipe_path, cache_path]() mutable {
++        renderer::save_shaders_cache_hashs(state, shader_cache_copy);
++
++        if (!recipes_data.empty()) {
++            std::ofstream file(recipe_path, std::ios::out | std::ios::binary | std::ios::trunc);
++            if (file.is_open()) {
++                file.write(reinterpret_cast<const char *>(recipes_data.data()), recipes_data.size());
++                file.close();
++            }
++        }
+ 
+-    std::ofstream pipeline_cache_file(path, std::ios::out | std::ios::binary | std::ios::trunc);
+-    if (!pipeline_cache_file.is_open())
+-        return;
++        if (pipeline_data.empty())
++            return;
+ 
+-    LOG_INFO("Saving pipeline cache...");
++        std::ofstream pipeline_cache_file(cache_path, std::ios::out | std::ios::binary | std::ios::trunc);
++        if (!pipeline_cache_file.is_open())
++            return;
+ 
+-    // first save the hashes of all pipelines
+-    auto write_integer = [&]<typename T>(T val) {
+-        pipeline_cache_file.write(reinterpret_cast<const char *>(&val), sizeof(T));
+-    };
+-    write_integer(pipeline_cache_magic);
+-    write_integer(pipelines.size());
+-    for (auto &[hash, _] : pipelines) {
+-        write_integer(hash);
+-    }
+-
+-    // then save the cache
+-    pipeline_cache_file.write(reinterpret_cast<const char *>(pipeline_data.data()), pipeline_data.size());
+-    pipeline_cache_file.close();
+-    LOG_INFO("Pipeline cache saved");
++        auto write_integer = [&]<typename T>(T val) {
++            pipeline_cache_file.write(reinterpret_cast<const char *>(&val), sizeof(T));
++        };
++        write_integer(pipeline_cache_magic);
++        write_integer(pipeline_hashes.size());
++        for (const uint64_t hash : pipeline_hashes)
++            write_integer(hash);
++        pipeline_cache_file.write(reinterpret_cast<const char *>(pipeline_data.data()), pipeline_data.size());
++        pipeline_cache_file.close();
++        LOG_INFO("Pipeline cache saved");
++    });
+ }
+ 
+-void PipelineCache::save_pipeline_recipes() {
++std::vector<uint8_t> PipelineCache::serialize_pipeline_recipes() {
++    std::vector<uint8_t> out;
+     if (pipeline_recipes.empty())
+-        return;
+-
+-    const std::string recipe_name = fmt::format("pipeline-recipes-vk{}.dat", shader::CURRENT_VERSION);
+-    const fs::path path = state.shaders_path / recipe_name;
+-
+-    std::ofstream file(path, std::ios::out | std::ios::binary | std::ios::trunc);
+-    if (!file.is_open())
+-        return;
+-
+-    LOG_INFO("Saving pipeline recipes ({} recipes)...", pipeline_recipes.size());
++        return out;
+ 
++    auto write_bytes = [&](const void *data, size_t size) {
++        const uint8_t *p = reinterpret_cast<const uint8_t *>(data);
++        out.insert(out.end(), p, p + size);
++    };
+     auto write_raw = [&]<typename T>(const T &val) {
+-        file.write(reinterpret_cast<const char *>(&val), sizeof(T));
++        write_bytes(&val, sizeof(T));
+     };
++    // same layout as before: this is the old body of save_pipeline_recipes with the file replaced by a buffer
++    struct File {
++        decltype(write_bytes) &w;
++        void write(const char *p, size_t n) { w(p, n); }
++    } file{ write_bytes };
+ 
+     write_raw(pipeline_recipes_magic);
+     write_raw(static_cast<uint32_t>(pipeline_recipes.size()));
+@@ -518,8 +554,7 @@ void PipelineCache::save_pipeline_recipes() {
+         write_raw(r.frag_has_no_output);
+         write_raw(r.is_maskupdate);
+     }
+-    file.close();
+-    LOG_INFO("Pipeline recipes saved");
++    return out;
+ }
+ 
+ void PipelineCache::read_pipeline_recipes() {
+@@ -616,6 +651,8 @@ void PipelineCache::drain_async_compilations() {
+ }
+ 
+ void PipelineCache::cleanup() {
++    join_save_thread();
++
+     // stop threads
+     if (use_async_compilation)
+         set_async_compilation(false);

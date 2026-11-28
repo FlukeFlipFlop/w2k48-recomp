@@ -1,0 +1,141 @@
+Normalise the shader translation key (ANOM-112): the 16-slot fragment/vertex texture hint array is context-wide, so units the
+program does not sample keep stale formats and one program got many cache entries with byte-identical SPIR-V (pub-28). The key
+(get_shader_inputs_hash) and the manifest variant record now use one normalised array: a sampled unit keeps its base format
+(`& 0x9F000000`) plus the `& 0x7000` swizzle for 1-/2-component bases (what gxp_parser.cpp:406-512 reads); every other unit is
+the default U8U8U8U8_ABGR. shader::CURRENT_VERSION 15 -> 16 (old caches are ignored, the manifest's shader-version follows).
+Touches only shaders.cpp and spirv_recompiler.h.
+
+--- a/vita3k/renderer/src/shaders.cpp
++++ b/vita3k/renderer/src/shaders.cpp
+@@ -20,6 +20,7 @@
+ 
+ #include <renderer/vulkan/state.h>
+ 
++#include <gxm/functions.h>
+ #include <gxm/types.h>
+ #include <renderer/state.h>
+ #include <renderer/types.h>
+@@ -147,6 +148,75 @@
+     return hash_bytes;
+ }
+ 
++// Normalised texture hints (shader-key-normalise). The 16 hint slots are context-wide: a unit the
++// program does not sample keeps whatever format was last set on it, and the translator never looks at
++// it. The translator reads a unit only for the program's own samplers (shader/src/spirv_recompiler.cpp
++// :624 and :1260, the sampler list of shader::get_program_input) and from the hint only the pair
++// (component type, component count): shader/src/gxp_parser.cpp:406-479 (type, a function of the base
++// format `fmt & SCE_GXM_TEXTURE_BASE_FORMAT_MASK` alone) and :481-512 (count: base format, plus
++// `fmt & SCE_GXM_TEXTURE_SWIZZLE_MASK` for the 1- and 2-component bases only; everything else is 4, or 1
++// for X8U24). So a sampled unit keeps its base format and, for the 1-/2-component bases, its swizzle
++// bits; every other unit becomes the context's default.
++static bool texture_base_is_1_or_2_component(uint32_t base) {
++    switch (base) {
++    // 1 component (gxp_parser.cpp:486-495)
++    case SCE_GXM_TEXTURE_BASE_FORMAT_U8:
++    case SCE_GXM_TEXTURE_BASE_FORMAT_S8:
++    case SCE_GXM_TEXTURE_BASE_FORMAT_U16:
++    case SCE_GXM_TEXTURE_BASE_FORMAT_S16:
++    case SCE_GXM_TEXTURE_BASE_FORMAT_F16:
++    case SCE_GXM_TEXTURE_BASE_FORMAT_U32:
++    case SCE_GXM_TEXTURE_BASE_FORMAT_S32:
++    case SCE_GXM_TEXTURE_BASE_FORMAT_F32:
++    case SCE_GXM_TEXTURE_BASE_FORMAT_F32M:
++    // 2 components (gxp_parser.cpp:498-505)
++    case SCE_GXM_TEXTURE_BASE_FORMAT_U8U8:
++    case SCE_GXM_TEXTURE_BASE_FORMAT_S8S8:
++    case SCE_GXM_TEXTURE_BASE_FORMAT_U16U16:
++    case SCE_GXM_TEXTURE_BASE_FORMAT_S16S16:
++    case SCE_GXM_TEXTURE_BASE_FORMAT_F16F16:
++    case SCE_GXM_TEXTURE_BASE_FORMAT_U32U32:
++    case SCE_GXM_TEXTURE_BASE_FORMAT_F32F32:
++        return true;
++    default:
++        return false;
++    }
++}
++
++// Bit i set = the program has a sampler on unit i (the samplers of shader::get_program_input: the
++// SAMPLER parameters and the dependent samplers, walked here without its allocations because the
++// shader key is computed for every draw).
++static uint32_t program_sampled_units(const SceGxmProgram &program) {
++    uint32_t mask = 0;
++    const SceGxmProgramParameter *params = program.program_parameters();
++    for (uint32_t i = 0; i < program.parameter_count; ++i) {
++        if (params[i].category == SCE_GXM_PARAMETER_CATEGORY_SAMPLER && params[i].resource_index < SCE_GXM_MAX_TEXTURE_UNITS)
++            mask |= 1u << params[i].resource_index;
++    }
++    if (program.dependent_sampler_count && gxp::get_container_by_index(program, 19)) {
++        const auto *dependent = program.dependent_sampler();
++        for (uint32_t i = 0; i < program.dependent_sampler_count; ++i) {
++            const uint32_t unit = dependent[i].resource_index_layout_offset / 4;
++            if (unit < SCE_GXM_MAX_TEXTURE_UNITS)
++                mask |= 1u << unit;
++        }
++    }
++    return mask;
++}
++
++static void normalise_texture_hints(const SceGxmProgram &program, const SceGxmTextureFormat *hints, uint32_t *out) {
++    const uint32_t sampled = program_sampled_units(program);
++    for (uint32_t i = 0; i < SCE_GXM_MAX_TEXTURE_UNITS; ++i) {
++        if (sampled & (1u << i)) {
++            const uint32_t fmt = static_cast<uint32_t>(hints[i]);
++            const uint32_t base = fmt & SCE_GXM_TEXTURE_BASE_FORMAT_MASK;
++            out[i] = base | (texture_base_is_1_or_2_component(base) ? (fmt & SCE_GXM_TEXTURE_SWIZZLE_MASK) : 0u);
++        } else {
++            out[i] = static_cast<uint32_t>(SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ABGR);
++        }
++    }
++}
++
+ Sha256Hash get_shader_inputs_hash(shader::Target target, const SceGxmProgram &program, const FeatureState &features, const shader::Hints &hints, bool maskupdate) {
+     std::vector<uint8_t> buf;
+     buf.reserve(128);
+@@ -181,12 +251,16 @@
+         buf.insert(buf.end(), cf_bytes, cf_bytes + sizeof(cf));
+ 
+         // Fragment textures
+-        const uint8_t *tex_bytes = reinterpret_cast<const uint8_t *>(hints.fragment_textures);
+-        buf.insert(buf.end(), tex_bytes, tex_bytes + sizeof(hints.fragment_textures));
++        uint32_t norm[SCE_GXM_MAX_TEXTURE_UNITS];
++        normalise_texture_hints(program, hints.fragment_textures, norm);
++        const uint8_t *tex_bytes = reinterpret_cast<const uint8_t *>(norm);
++        buf.insert(buf.end(), tex_bytes, tex_bytes + sizeof(norm));
+     } else {
+         // Vertex textures
+-        const uint8_t *tex_bytes = reinterpret_cast<const uint8_t *>(hints.vertex_textures);
+-        buf.insert(buf.end(), tex_bytes, tex_bytes + sizeof(hints.vertex_textures));
++        uint32_t norm[SCE_GXM_MAX_TEXTURE_UNITS];
++        normalise_texture_hints(program, hints.vertex_textures, norm);
++        const uint8_t *tex_bytes = reinterpret_cast<const uint8_t *>(norm);
++        buf.insert(buf.end(), tex_bytes, tex_bytes + sizeof(norm));
+ 
+         // Vertex attributes. Serialised field by field: SceGxmVertexAttribute has a padding
+         // byte after componentCount, and these structs are copied verbatim out of guest
+@@ -288,10 +362,13 @@
+         return {};
+     const bool is_frag = program.is_fragment();
+     std::string body = fmt::format("{} {} {} {}", is_frag ? 'F' : 'V', hex_string(get_shader_hash(program)), (tag && tag[0]) ? tag : "-", maskupdate ? 1 : 0);
+-    auto tex_list = [](const SceGxmTextureFormat *t) {
++    // the same normalised hints the inputs hash covers (shader-key-normalise), so the two keys agree
++    auto tex_list = [&program](const SceGxmTextureFormat *t) {
++        uint32_t norm[SCE_GXM_MAX_TEXTURE_UNITS];
++        normalise_texture_hints(program, t, norm);
+         std::string s;
+         for (int i = 0; i < SCE_GXM_MAX_TEXTURE_UNITS; ++i)
+-            s += fmt::format("{}{:x}", i ? "," : "", static_cast<uint32_t>(t[i]));
++            s += fmt::format("{}{:x}", i ? "," : "", norm[i]);
+         return s;
+     };
+     if (is_frag) {
+--- a/vita3k/shader/include/shader/spirv_recompiler.h
++++ b/vita3k/shader/include/shader/spirv_recompiler.h
+@@ -31,7 +31,7 @@
+ static constexpr int COLOR_ATTACHMENT_TEXTURE_SLOT_IMAGE = 0;
+ static constexpr int MASK_TEXTURE_SLOT_IMAGE = 1;
+ static constexpr int COLOR_ATTACHMENT_RAW_TEXTURE_SLOT_IMAGE = 3;
+-static constexpr uint32_t CURRENT_VERSION = 15;
++static constexpr uint32_t CURRENT_VERSION = 16;
+ // fragment shader using the rendering surface as a storage image (because of shader interlock) have a line
+ // layout (constant_id = GAMMA_CORRECTION_SPECIALIZATIO_ID) const bool is_srgb = false;
+ // Setting this constant to true performs gamma correction in the shader

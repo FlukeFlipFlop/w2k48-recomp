@@ -1,0 +1,14 @@
+# Register-promotion pilot list (task 12, v2 2026-11-06). Source: a fresh race profile
+# (tools/perf_bench.sh profile on the FN_PROMOTE=0 build, "Top 30 Functions by CPU Time"):
+# the top 10 functions with no overlay (nm shows guest_fn_<addr> as W), about 23.5 % of race CPU.
+# Skipped as overlaid (T): 0x8101bc7a, 0x813b7fc4, 0x8103f11e. The v1 list came from a stale profile.
+0x813bac40
+0x812fc59a
+0x81003dd2
+0x8118c300
+0x8122186e
+0x8103d148
+0x8127a8ac
+0x81033954
+0x8127a712
+0x813c2634

@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 w2k48-recomp contributors
+
+# Install once per clone with:  git config core.hooksPath tools/hooks
+# The leak guard (scripts/check_publishable.sh) lives in the private companion repo, not here. This hook runs
+# it with --staged when it can be found, and only warns when it cannot, so a clone without the private
+# repo still commits. Locate the private repo with $W2K48_PRIVATE_DIR, or `git config w2k48.privateDir`,
+# or fall back to a sibling directory named w2k48-private.
+root="$(git rev-parse --show-toplevel)" || exit 1
+priv="${W2K48_PRIVATE_DIR:-$(git config --get w2k48.privateDir)}"
+priv="${priv:-$root/../w2k48-private}"
+guard="$priv/scripts/check_publishable.sh"
+if [ -x "$guard" ]; then
+    cd "$root" && exec "$guard" --staged
+fi
+echo "warning: leak guard not found ($guard); commit not checked. Set W2K48_PRIVATE_DIR or git config w2k48.privateDir." >&2
+exit 0

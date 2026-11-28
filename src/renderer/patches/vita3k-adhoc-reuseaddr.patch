@@ -1,0 +1,14 @@
+diff --git a/vita3k/net/src/p2psocket.cpp b/vita3k/net/src/p2psocket.cpp
+index cefa8019..93b0ccaf 100644
+--- a/vita3k/net/src/p2psocket.cpp
++++ b/vita3k/net/src/p2psocket.cpp
+@@ -99,6 +99,9 @@ int P2PSocket::send_packet(const void *msg, unsigned int len, int flags, const S
+ 
+ int P2PSocket::bind(const SceNetSockaddr *addr, unsigned int addrlen) {
+     const auto p2p_addr = convertP2PToPosix(addr);
++    // Let another process (e.g. the recompiled game) share the folded P2P port on the same host.
++    const int reuse = 1;
++    setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, (const char *)&reuse, sizeof(reuse));
+     return PosixSocket::bind(&p2p_addr, addrlen);
+ }
+ 

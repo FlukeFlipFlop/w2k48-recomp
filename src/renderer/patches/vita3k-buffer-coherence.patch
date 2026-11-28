@@ -1,0 +1,192 @@
+Vulkan buffer trapping: a coherence check for clean trapped buffers (class r_stale_buf), log-only.
+
+BufferTrapping::access_buffer trusts a clean (dirty == false) trapped buffer and returns its host copy without reading the
+guest bytes again; the dirty flag is set by the page-protect callback. If a store is never trapped (a write path that
+bypasses the protect, a protect dropped by an overlapping unmap/merge, a copy whose mapping went away) the buffer stays
+stale for good. One clean hit in W2048_CORRUPT_COHERENCE_EVERY (default 64, 0 = off, also off under W2048_CORRUPT=0) is
+compared with the guest bytes of the page-aligned range the protect covers and its copy location with the mapping that
+covers it now; a mismatch with dirty still false is logged ("Stale trapped buffer ..."; the port's log sink turns it into a
+[corrupt] record). The unaligned head/tail, which the protect never covers, is reported separately ("Trapped buffer edge").
+Storage buffers that the GPU writes (always_trap) are skipped. W2048_TEST_STALE_BUF_AT=<frame> (set by the port in the
+reference profile only) flips a guest byte behind the trap once and shows the check fires. The port sets
+w2048_coherence_frame each presented frame.
+
+diff --git a/vita3k/renderer/src/vulkan/renderer.cpp b/vita3k/renderer/src/vulkan/renderer.cpp
+index c6e533c9..eeebc27c 100644
+--- a/vita3k/renderer/src/vulkan/renderer.cpp
++++ b/vita3k/renderer/src/vulkan/renderer.cpp
+@@ -38,8 +38,12 @@
+ #include <overlay/display_manager.h>
+ 
+ #include <algorithm>
++#include <chrono>
+ #include <mutex>
+ #include <string_view>
++#ifndef _WIN32
++#include <sys/mman.h> // W2048 coherence test switch (mprotect)
++#endif
+ #include <unordered_set>
+ #include <vector>
+ 
+@@ -1814,6 +1818,12 @@ renderer::VulkanDeviceInfo renderer::enumerate_vulkan_devices(const std::string
+     return info;
+ }
+ 
++// Buffer-trapping coherence check: see coherence_check below (W2048_CORRUPT_COHERENCE_EVERY).
++// Set by the port: the present frame (for the log lines and the test switch), and the test frame
++// (W2048_TEST_STALE_BUF_AT, reference profile only).
++std::atomic<unsigned> w2048_coherence_frame{ 0 };
++std::atomic<unsigned> w2048_coherence_test_frame{ 0 };
++
+ namespace renderer::vulkan {
+ 
+ void VKState::precompile_shader(const ShadersHash &hash) {
+@@ -1856,6 +1866,130 @@ void VKState::set_turbo_mode(bool set) {
+ }
+ #endif
+ 
++namespace {
++// Buffer-trapping coherence check (W2048_CORRUPT_COHERENCE_EVERY=<n>, default 64, 0 = off; also off under
++// W2048_CORRUPT=0). A clean trapped buffer (dirty == false) is trusted: access_buffer returns its host copy without
++// reading the guest bytes again. One clean hit in n is verified: the copy is compared with the guest bytes of the
++// page-aligned range the protect covers (the only part a guest store is guaranteed to trap), and the copy's
++// destination is compared with the mapping that holds it now. A mismatch while `dirty` is still false is a store
++// the trap never saw (or a buffer whose mapping went away): logged as "Stale trapped buffer", which the port's log
++// sink turns into a [corrupt] record (class r_stale_buf). The unaligned head and tail of a buffer are not
++// trapped by design; a difference there is logged as "Trapped buffer edge" (class r_buf_edge). Both are log-only.
++struct CoherenceConfig {
++    uint32_t every = 64;
++    CoherenceConfig() {
++        const char *off = std::getenv("W2048_CORRUPT");
++        if (off && off[0] == '0')
++            every = 0;
++        if (const char *env = std::getenv("W2048_CORRUPT_COHERENCE_EVERY"))
++            every = static_cast<uint32_t>(std::strtoul(env, nullptr, 0));
++    }
++};
++
++uint64_t coherence_stale = 0, coherence_edge = 0;
++
++bool coherence_report_due(uint64_t n) {
++    return n <= 20 || (n % 100) == 0;
++}
++
++// Returns true when the buffer was found stale.
++bool coherence_check(VKState &state, Address addr, uint32_t size, TrappedBuffer &buffer, MemState &mem) {
++    const Address lo = align(addr, KiB(4));
++    const Address hi = align_down(addr + size, KiB(4));
++    if (hi <= lo)
++        return false;
++    bool stale = false;
++
++    auto mem_it = state.mapped_memories.lower_bound(addr);
++    if (mem_it != state.mapped_memories.end() && mem_it->first <= addr) {
++        const uint8_t *expected = reinterpret_cast<uint8_t *>(std::get<vkutil::Buffer>(mem_it->second.buffer_impl).mapped_data) + (addr - mem_it->first);
++        if (expected != buffer.mapped_location) {
++            if (coherence_report_due(++coherence_stale))
++                LOG_ERROR("Stale trapped buffer at {} ({} bytes), frame {}: its copy {} is not in the mapping that covers it now ({}, mapped at {} + {})", log_hex(addr), size,
++                    w2048_coherence_frame.load(), fmt::ptr(buffer.mapped_location), fmt::ptr(expected), log_hex(mem_it->first), log_hex(mem_it->second.size));
++            return true;
++        }
++    }
++
++    const uint8_t *guest = Ptr<uint8_t>(lo).get(mem);
++    const uint8_t *copy = buffer.mapped_location + (lo - addr);
++    const uint32_t inner = hi - lo;
++    if (memcmp(copy, guest, inner) != 0 && !buffer.dirty.load()) {
++        uint32_t first = 0, count = 0;
++        for (uint32_t i = 0; i < inner; i++) {
++            if (copy[i] != guest[i]) {
++                if (count++ == 0)
++                    first = i;
++            }
++        }
++        // a store that landed during the compare has set dirty (the trap runs before the store): re-read it
++        if (!buffer.dirty.load()) {
++            stale = true;
++            if (coherence_report_due(++coherence_stale))
++                LOG_ERROR("Stale trapped buffer at {} ({} bytes), frame {}: {} of {} protected bytes differ from the guest memory, first at {} (copy {:#04x}, guest {:#04x}), buffer clean",
++                    log_hex(addr), size, w2048_coherence_frame.load(), count, inner, log_hex(lo + first), copy[first], guest[first]);
++        }
++    }
++    if (!stale) {
++        const uint8_t *tail_copy = buffer.mapped_location + (hi - addr);
++        const bool head = lo > addr && memcmp(buffer.mapped_location, Ptr<uint8_t>(addr).get(mem), lo - addr) != 0;
++        const bool tail = addr + size > hi && memcmp(tail_copy, Ptr<uint8_t>(hi).get(mem), addr + size - hi) != 0;
++        if ((head || tail) && !buffer.dirty.load() && coherence_report_due(++coherence_edge))
++            LOG_WARN("Trapped buffer edge at {} ({} bytes), frame {}: the unprotected {} differs from the guest memory (not trapped by design)", log_hex(addr), size,
++                w2048_coherence_frame.load(), head ? (tail ? "head and tail" : "head") : "tail");
++    }
++    return stale;
++}
++
++// true when a check should run for this clean hit
++bool coherence_due() {
++    static const CoherenceConfig config;
++    static uint64_t clean_hits = 0;
++    return config.every != 0 && (++clean_hits % config.every) == 0;
++}
++
++// W2048_TRACE_COHERENCE=1: the check's own cost (checks, bytes compared, time), one info line per 512 checks.
++bool coherence_check_timed(VKState &state, Address addr, uint32_t size, TrappedBuffer &buffer, MemState &mem) {
++    static const bool trace = std::getenv("W2048_TRACE_COHERENCE") != nullptr;
++    if (!trace)
++        return coherence_check(state, addr, size, buffer, mem);
++    static uint64_t checks = 0, bytes = 0, ns = 0, worst = 0;
++    const auto t0 = std::chrono::steady_clock::now();
++    const bool stale = coherence_check(state, addr, size, buffer, mem);
++    const uint64_t dt = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
++    checks++;
++    bytes += size;
++    ns += dt;
++    worst = std::max(worst, dt);
++    if ((checks % 512) == 0)
++        LOG_INFO("Buffer coherence: {} checks, {} MB compared, {:.1f} us/check mean, {:.1f} us worst, frame {}", checks, bytes >> 20, ns / 1000.0 / checks, worst / 1000.0,
++            w2048_coherence_frame.load());
++    return stale;
++}
++
++// W2048_TEST_STALE_BUF_AT=<frame>: once, change one byte of a clean trapped buffer's guest bytes behind the
++// write trap's back (mprotect the page read/write directly, flip the byte), run the check on it, put everything back.
++void coherence_test(VKState &state, Address addr, uint32_t size, TrappedBuffer &buffer, MemState &mem) {
++    static bool done = false;
++    const unsigned at = w2048_coherence_test_frame.load();
++    if (done || at == 0 || w2048_coherence_frame.load() < at || buffer.dirty.load())
++        return;
++    const Address lo = align(addr, KiB(4));
++    if (align_down(addr + size, KiB(4)) <= lo)
++        return;
++    done = true;
++    uint8_t *page = Ptr<uint8_t>(lo).get(mem);
++    LOG_WARN("TEST W2048_TEST_STALE_BUF_AT: flipping one guest byte at {} behind the write trap (buffer {}, {} bytes), frame {}", log_hex(lo), log_hex(addr), size,
++        w2048_coherence_frame.load());
++    mprotect(page, KiB(4), PROT_READ | PROT_WRITE);
++    page[0] ^= 0xFF;
++    const bool found = coherence_check(state, addr, size, buffer, mem);
++    page[0] ^= 0xFF;
++    mprotect(page, KiB(4), PROT_READ);
++    LOG_WARN("TEST W2048_TEST_STALE_BUF_AT: the check {} the change; the byte is restored", found ? "found" : "did NOT find");
++}
++} // namespace
++
+ BufferTrapping::BufferTrapping(VKState &state)
+     : state(state) {}
+ 
+@@ -1904,9 +2038,15 @@ TrappedBuffer *BufferTrapping::access_buffer(Address addr, uint32_t size, MemSta
+     if (it != trapped_buffers.end()) {
+         // must check if everything match
+         TrappedBuffer &buffer = it->second;
+-        if (!buffer.dirty && buffer.size >= size)
+-            // nothing to change
++        if (!buffer.dirty && buffer.size >= size) {
++            // nothing to change (W2048: one clean hit in n is verified against the guest bytes)
++            if (!always_trap) {
++                coherence_test(state, addr, size, buffer, mem);
++                if (coherence_due())
++                    coherence_check_timed(state, addr, size, buffer, mem);
++            }
+             return &it->second;
++        }
+     } else {
+         it = trapped_buffers.emplace(std::piecewise_construct, std::forward_as_tuple(addr), std::forward_as_tuple()).first;
+         is_new = true;

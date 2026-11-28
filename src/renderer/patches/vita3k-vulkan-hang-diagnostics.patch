@@ -1,0 +1,193 @@
+diff --git a/vita3k/renderer/src/vulkan/context.cpp b/vita3k/renderer/src/vulkan/context.cpp
+index bd629064..7cfe4b7d 100644
+--- a/vita3k/renderer/src/vulkan/context.cpp
++++ b/vita3k/renderer/src/vulkan/context.cpp
+@@ -27,6 +27,25 @@
+ 
+ #include <util/log.h>
+ #include <util/overloaded.h>
++#include <chrono>
++#include <cstdlib>
++#include <limits>
++
++// W2048_V3K_FENCE_TIMEOUT_MS=<n> (diagnostic, task 55): bound the fences/condvar waits below to n ms
++// (=1 selects 3000 ms) and log "[vulkan-hang]" when one times out. Unset (default) = stock behaviour: wait forever.
++static uint64_t w2048_fence_timeout_ns() {
++    static const uint64_t ns = []() -> uint64_t {
++        const char *env = std::getenv("W2048_V3K_FENCE_TIMEOUT_MS");
++        if (env == nullptr || *env == '\0')
++            return std::numeric_limits<uint64_t>::max();
++        const unsigned long long ms = std::strtoull(env, nullptr, 10);
++        if (ms == 0)
++            return std::numeric_limits<uint64_t>::max();
++        return (ms == 1 ? 3000ULL : ms) * 1'000'000ULL;
++    }();
++    return ns;
++}
++
+ 
+ namespace renderer::vulkan {
+ 
+@@ -35,9 +54,16 @@ void VKState::wait_thread_function(const MemState &mem) {
+     std::vector<vk::Fence> fences;
+ 
+     auto wait_for_fences = [&]() {
++        int timeout_count = 0;
+         while (!fences.empty()) {
+             // timeout so we can check for shutdown
+-            auto result = device.waitForFences(fences, VK_TRUE, 100'000'000ULL);
++            vk::Result result;
++            try {
++                result = device.waitForFences(fences, VK_TRUE, 100'000'000ULL);
++            } catch (const vk::DeviceLostError &e) {
++                LOG_CRITICAL("[vulkan-device-lost] wait_thread_function: waitForFences caught DeviceLostError: {}", e.what());
++                throw;
++            }
+             if (result == vk::Result::eSuccess) {
+                 // don't reset them
+                 fences.clear();
+@@ -48,9 +74,17 @@ void VKState::wait_thread_function(const MemState &mem) {
+                     fences.clear();
+                     return;
+                 }
++                timeout_count++;
++                if (timeout_count % 30 == 0) {
++                    LOG_ERROR("[vulkan-hang] wait_thread_function: waitForFences TIMED OUT for {} seconds! Waiting on {} fences.", timeout_count / 10, fences.size());
++                    for (size_t fi = 0; fi < fences.size(); ++fi) {
++                        auto fence_status = device.getFenceStatus(fences[fi]);
++                        LOG_ERROR("[vulkan-hang] fence[{}] status: {}", fi, vk::to_string(fence_status));
++                    }
++                }
+                 continue;
+             }
+-            LOG_ERROR("Could not wait for fences.");
++            LOG_ERROR("[vulkan-hang] wait_thread_function: waitForFences FAILED with result: {}", vk::to_string(result));
+             assert(false);
+             fences.clear();
+             return;
+@@ -750,13 +784,26 @@ void new_frame(VKContext &context) {
+ 
+             // the wait is done by the wait thread
+             std::unique_lock<std::mutex> lock(state.new_frame_mutex);
+-            state.new_frame_condv.wait(lock, [&]() {
++            auto frame_done = [&]() {
+                 return state.last_frame_waited >= previous_frame_timestamp;
+-            });
++            };
++            bool waited_ok = true;
++            if (w2048_fence_timeout_ns() == std::numeric_limits<uint64_t>::max())
++                state.new_frame_condv.wait(lock, frame_done);
++            else
++                waited_ok = state.new_frame_condv.wait_for(lock, std::chrono::nanoseconds(w2048_fence_timeout_ns()), frame_done);
++            if (!waited_ok) {
++                LOG_ERROR("[vulkan-hang] new_frame: wait on previous frame TIMED OUT (W2048_V3K_FENCE_TIMEOUT_MS)! frame_timestamp={}, last_frame_waited={}, needed={}",
++                          state.frame_timestamp, state.last_frame_waited, previous_frame_timestamp);
++            }
+         } else {
+-            auto result = device.waitForFences(frame.rendered_fences, VK_TRUE, std::numeric_limits<uint64_t>::max());
++            auto result = device.waitForFences(frame.rendered_fences, VK_TRUE, w2048_fence_timeout_ns());
+             if (result != vk::Result::eSuccess) {
+-                LOG_ERROR("Could not wait for fences.");
++                LOG_ERROR("[vulkan-hang] new_frame: waitForFences TIMED OUT (W2048_V3K_FENCE_TIMEOUT_MS) or FAILED with result: {}", vk::to_string(result));
++                for (size_t fi = 0; fi < frame.rendered_fences.size(); ++fi) {
++                    auto fence_status = device.getFenceStatus(frame.rendered_fences[fi]);
++                    LOG_ERROR("[vulkan-hang] fence[{}] status: {}", fi, vk::to_string(fence_status));
++                }
+                 assert(false);
+                 return;
+             }
+diff --git a/vita3k/renderer/src/vulkan/screen_renderer.cpp b/vita3k/renderer/src/vulkan/screen_renderer.cpp
+index 67772cc8..17165228 100644
+--- a/vita3k/renderer/src/vulkan/screen_renderer.cpp
++++ b/vita3k/renderer/src/vulkan/screen_renderer.cpp
+@@ -23,6 +23,24 @@
+ 
+ #include <cstdint>
+ #include <exception>
++#include <cstdlib>
++#include <limits>
++
++// W2048_V3K_FENCE_TIMEOUT_MS=<n> (diagnostic, task 55): bound the fences/condvar waits below to n ms
++// (=1 selects 3000 ms) and log "[vulkan-hang]" when one times out. Unset (default) = stock behaviour: wait forever.
++static uint64_t w2048_fence_timeout_ns() {
++    static const uint64_t ns = []() -> uint64_t {
++        const char *env = std::getenv("W2048_V3K_FENCE_TIMEOUT_MS");
++        if (env == nullptr || *env == '\0')
++            return std::numeric_limits<uint64_t>::max();
++        const unsigned long long ms = std::strtoull(env, nullptr, 10);
++        if (ms == 0)
++            return std::numeric_limits<uint64_t>::max();
++        return (ms == 1 ? 3000ULL : ms) * 1'000'000ULL;
++    }();
++    return ns;
++}
++
+ 
+ #ifdef _WIN32
+ #include <vulkan/vulkan_win32.h>
+@@ -453,9 +471,10 @@ bool ScreenRenderer::acquire_swapchain_image() {
+         need_rebuild = !surface_matches_window_size();
+ 
+     // wait for the previous frame using this image to finish
+-    auto result = state.device.waitForFences(fences[swapchain_image_idx], VK_TRUE, next_image_timeout);
++    auto result = state.device.waitForFences(fences[swapchain_image_idx], VK_TRUE, w2048_fence_timeout_ns());
+     if (result != vk::Result::eSuccess) {
+-        LOG_ERROR("Could not wait for fences.");
++        LOG_ERROR("[vulkan-hang] screen_renderer: waitForFences TIMED OUT (W2048_V3K_FENCE_TIMEOUT_MS) or failed: {} (swapchain_idx={})",
++                  vk::to_string(result), swapchain_image_idx);
+         return false;
+     }
+     state.device.resetFences(fences[swapchain_image_idx]);
+diff --git a/vita3k/renderer/src/vulkan/texture.cpp b/vita3k/renderer/src/vulkan/texture.cpp
+index 5c9a6dd7..bdd1403b 100644
+--- a/vita3k/renderer/src/vulkan/texture.cpp
++++ b/vita3k/renderer/src/vulkan/texture.cpp
+@@ -31,6 +31,24 @@
+ 
+ #include "../port_trace.h"
+ 
++#include <cstdlib>
++#include <limits>
++
++// W2048_V3K_FENCE_TIMEOUT_MS=<n> (diagnostic, task 55): bound the fences/condvar waits below to n ms
++// (=1 selects 3000 ms) and log "[vulkan-hang]" when one times out. Unset (default) = stock behaviour: wait forever.
++static uint64_t w2048_fence_timeout_ns() {
++    static const uint64_t ns = []() -> uint64_t {
++        const char *env = std::getenv("W2048_V3K_FENCE_TIMEOUT_MS");
++        if (env == nullptr || *env == '\0')
++            return std::numeric_limits<uint64_t>::max();
++        const unsigned long long ms = std::strtoull(env, nullptr, 10);
++        if (ms == 0)
++            return std::numeric_limits<uint64_t>::max();
++        return (ms == 1 ? 3000ULL : ms) * 1'000'000ULL;
++    }();
++    return ns;
++}
++
+ namespace renderer::vulkan {
+ 
+ // return if this format can be used to read a depth stencil buffer
+@@ -246,9 +264,9 @@ void VKTextureCache::prepare_staging_buffer(bool is_configure) {
+             }
+             context->cmdbuffers_to_submit.clear();
+ 
+-            auto result = state.device.waitForFences(current_fence, VK_TRUE, std::numeric_limits<uint64_t>::max());
++            auto result = state.device.waitForFences(current_fence, VK_TRUE, w2048_fence_timeout_ns());
+             if (result != vk::Result::eSuccess) {
+-                LOG_ERROR("Could not wait for fences.");
++                LOG_ERROR("[vulkan-hang] texture prepare_staging_buffer: waitForFences(current_fence) TIMED OUT (W2048_V3K_FENCE_TIMEOUT_MS) or failed: {}", vk::to_string(result));
+                 assert(false);
+                 return;
+             }
+@@ -267,9 +285,9 @@ void VKTextureCache::prepare_staging_buffer(bool is_configure) {
+             }
+         } else {
+             // wait for the fence, but don't reset it
+-            auto result = state.device.waitForFences(staging_buffer->waiting_fence, VK_TRUE, std::numeric_limits<uint64_t>::max());
++            auto result = state.device.waitForFences(staging_buffer->waiting_fence, VK_TRUE, w2048_fence_timeout_ns());
+             if (result != vk::Result::eSuccess) {
+-                LOG_ERROR("Could not wait for fences.");
++                LOG_ERROR("[vulkan-hang] texture prepare_staging_buffer: waitForFences(waiting_fence) TIMED OUT (W2048_V3K_FENCE_TIMEOUT_MS) or failed: {}", vk::to_string(result));
+                 assert(false);
+                 return;
+             }

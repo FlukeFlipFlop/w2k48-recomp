@@ -1,0 +1,832 @@
+diff --git a/vita3k/renderer/include/renderer/vulkan/pipeline_cache.h b/vita3k/renderer/include/renderer/vulkan/pipeline_cache.h
+index 9dd0644a..276c5d22 100644
+--- a/vita3k/renderer/include/renderer/vulkan/pipeline_cache.h
++++ b/vita3k/renderer/include/renderer/vulkan/pipeline_cache.h
+@@ -20,6 +20,8 @@
+ #include <blockingconcurrentqueue.h>
+ #include <util/containers.h>
+ #include <vkutil/vkutil.h>
++#include <renderer/types.h>
++#include <shader/usse_program_analyzer.h>
+ 
+ #include <array>
+ #include <limits>
+@@ -49,6 +51,39 @@ struct VKState;
+ struct VKContext;
+ struct CompileRequest;
+ 
++struct RenderPassKey {
++    vk::Format format = vk::Format::eUndefined;
++    bool force_load = false;
++    bool force_store = false;
++    bool is_color_transient = false;
++    bool no_color = false;
++};
++
++struct PipelineRecipe {
++    uint64_t pipeline_hash = 0;
++    RenderPassKey render_pass_key;
++    uint32_t primitive = 0;
++    std::vector<uint8_t> record_data;
++    vk::PipelineColorBlendAttachmentState blending;
++
++    Sha256Hash vert_program_hash{};
++    Sha256Hash vert_inputs_hash{};
++    Sha256Hash vert_lookup_key{};
++    uint16_t vert_texture_count = 0;
++    std::vector<SceGxmVertexAttribute> attributes;
++    std::vector<SceGxmVertexStream> streams;
++    std::vector<std::pair<uint32_t, shader::usse::AttributeInformation>> attribute_infos;
++
++    Sha256Hash frag_program_hash{};
++    Sha256Hash frag_inputs_hash{};
++    Sha256Hash frag_lookup_key{};
++    uint16_t frag_texture_count = 0;
++    bool is_frag_color_used = false;
++    bool has_no_effect = false;
++    bool frag_has_no_output = false;
++    bool is_maskupdate = false;
++};
++
+ using PipelineCompileQueue = moodycamel::BlockingConcurrentQueue<CompileRequest *>;
+ 
+ class PipelineCache {
+@@ -102,10 +137,17 @@ private:
+     moodycamel::ProducerToken pipeline_compile_queue_token;
+     std::vector<std::thread> worker_threads;
+ 
++    std::map<uint64_t, PipelineRecipe> pipeline_recipes;
++    std::map<VkRenderPass, RenderPassKey> render_pass_keys;
++
+     // each pipeline compiler thread uses this function as its entrypoint
+     void compiler_thread(MemState &mem);
+ 
+-    vk::Pipeline compile_pipeline(SceGxmPrimitiveType type, vk::RenderPass render_pass, const SceGxmVertexProgram &vertex_program_gxm, const SceGxmFragmentProgram &fragment_program_gxm, const GxmRecordState &record, const shader::Hints &hints, MemState &mem);
++    vk::Pipeline compile_pipeline(SceGxmPrimitiveType type, vk::RenderPass render_pass, const SceGxmVertexProgram &vertex_program_gxm, const SceGxmFragmentProgram &fragment_program_gxm, const GxmRecordState &record, const shader::Hints &hints, MemState &mem, uint64_t pipeline_key = 0);
++    vk::Pipeline compile_pipeline_from_recipe(const PipelineRecipe &recipe);
++
++    void save_pipeline_recipes();
++    void read_pipeline_recipes();
+ 
+ public:
+     // if not 0, next time the pipeline cache should be saved (in seconds since epoch)
+@@ -131,12 +173,14 @@ public:
+ 
+     void read_pipeline_cache();
+     void save_pipeline_cache();
++    void drain_async_compilations();
+ 
+     vk::RenderPass retrieve_render_pass(vk::Format format, bool force_load, bool force_store, bool is_color_transient, bool no_color = false);
+     vk::RenderPass retrieve_mask_render_pass();
+     vk::Pipeline retrieve_pipeline(VKContext &context, SceGxmPrimitiveType &type, bool consider_for_async, MemState &mem);
+ 
+     vk::ShaderModule precompile_shader(const Sha256Hash &hash, bool search_first = true);
++    vk::ShaderModule precompile_shader(const Sha256Hash &hash, const SceGxmProgram &program, const shader::Hints &hints, bool maskupdate);
+ 
+     void set_async_compilation(bool enable);
+ };
+diff --git a/vita3k/renderer/src/vulkan/pipeline_cache.cpp b/vita3k/renderer/src/vulkan/pipeline_cache.cpp
+index 7cad8396..270dcdaa 100644
+--- a/vita3k/renderer/src/vulkan/pipeline_cache.cpp
++++ b/vita3k/renderer/src/vulkan/pipeline_cache.cpp
+@@ -56,6 +56,7 @@ struct CompileRequest {
+     SceGxmVertexProgram *vertex_program_gxm;
+     SceGxmFragmentProgram *fragment_program_gxm;
+     shader::Hints hints;
++    uint64_t pipeline_key = 0;
+ 
+     // the content of the record useful for the pipeline creation
+     alignas(8) uint8_t record_data[record_pipeline_len];
+@@ -287,60 +288,128 @@ void PipelineCache::set_async_compilation(bool enable) {
+ 
+ // magic number put at the beginning of the pipeline cache file
+ constexpr uint32_t pipeline_cache_magic = 0xBEEF4321;
++constexpr uint32_t pipeline_recipes_magic = 0xCAFE1301;
+ 
+ void PipelineCache::read_pipeline_cache() {
++    const char *force_recompile = std::getenv("W2048_FORCE_RECOMPILE_SHADERS");
++    if (force_recompile && force_recompile[0] != '\0' && force_recompile[0] != '0') {
++        LOG_INFO("W2048_FORCE_RECOMPILE_SHADERS is set: skipping shader and pipeline disk cache read.");
++        return;
++    }
++
+     const std::string pipeline_cache_name = fmt::format("pipeline-cache-vk{}.dat", shader::CURRENT_VERSION);
+     const fs::path path = state.shaders_path / pipeline_cache_name;
+ 
+     std::ifstream pipeline_cache_file(path, std::ios::in | std::ios::binary);
+-    if (!pipeline_cache_file.is_open())
+-        return;
++    if (pipeline_cache_file.is_open()) {
++        LOG_INFO("Found pipeline cache, reading...");
+ 
+-    LOG_INFO("Found pipeline cache, reading...");
++        pipeline_cache_file.seekg(0, std::ifstream::end);
++        size_t pipeline_size = pipeline_cache_file.tellg();
++        pipeline_cache_file.seekg(0);
+ 
+-    pipeline_cache_file.seekg(0, std::ifstream::end);
+-    size_t pipeline_size = pipeline_cache_file.tellg();
+-    pipeline_cache_file.seekg(0);
+-
+-    if (pipeline_size < sizeof(uint32_t) + sizeof(size_t))
+-        return;
+-
+-    // read the hashes
+-    auto read_integer = [&]<typename T>(T &val) {
+-        pipeline_cache_file.read(reinterpret_cast<char *>(&val), sizeof(T));
+-    };
+-    uint32_t magic_number;
+-    read_integer(magic_number);
+-    size_t nb_hashes;
+-    read_integer(nb_hashes);
+-    // safety check
+-    size_t hashes_size = sizeof(magic_number) + sizeof(nb_hashes) + nb_hashes * sizeof(uint64_t);
+-    if (magic_number != pipeline_cache_magic || pipeline_size < hashes_size) {
+-        LOG_WARN("Pipeline cache is corrupted, ignoring it.");
++        if (pipeline_size >= sizeof(uint32_t) + sizeof(size_t)) {
++            auto read_integer = [&]<typename T>(T &val) {
++                pipeline_cache_file.read(reinterpret_cast<char *>(&val), sizeof(T));
++            };
++            uint32_t magic_number;
++            read_integer(magic_number);
++            size_t nb_hashes;
++            read_integer(nb_hashes);
++            size_t hashes_size = sizeof(magic_number) + sizeof(nb_hashes) + nb_hashes * sizeof(uint64_t);
++            if (magic_number == pipeline_cache_magic && pipeline_size >= hashes_size) {
++                pipeline_size -= hashes_size;
++
++                for (size_t i = 0; i < nb_hashes; i++) {
++                    uint64_t hash;
++                    read_integer(hash);
++                    pipelines[hash] = nullptr;
++                }
++
++                std::vector<char> pipeline_data(pipeline_size);
++                pipeline_cache_file.read(pipeline_data.data(), pipeline_size);
++
++                vk::PipelineCacheCreateInfo cache_info{
++                    .initialDataSize = pipeline_size,
++                    .pInitialData = pipeline_data.data()
++                };
++
++                state.device.destroyPipelineCache(pipeline_cache);
++                pipeline_cache = state.device.createPipelineCache(cache_info);
++                LOG_INFO("Pipeline cache read and loaded");
++            } else {
++                LOG_WARN("Pipeline cache is corrupted, ignoring it.");
++            }
++        }
+         pipeline_cache_file.close();
+-        return;
+     }
+-    pipeline_size -= hashes_size;
+ 
+-    // insert hashes with null pipeline
+-    for (size_t i = 0; i < nb_hashes; i++) {
+-        uint64_t hash;
+-        read_integer(hash);
+-        pipelines[hash] = nullptr;
+-    }
++    // Preload cached SPIR-V shader modules from state.shaders_path
++    if (fs::exists(state.shaders_path) && !fs::is_empty(state.shaders_path)) {
++        const std::string prefix = fmt::format("vk{}-", shader::CURRENT_VERSION);
++        const std::string suffix = ".spv";
++        auto hex_val = [](char c) -> int {
++            if (c >= '0' && c <= '9') return c - '0';
++            if (c >= 'a' && c <= 'f') return c - 'a' + 10;
++            if (c >= 'A' && c <= 'F') return c - 'A' + 10;
++            return -1;
++        };
++        auto parse_hex64 = [&](std::string_view hex, Sha256Hash &out) -> bool {
++            if (hex.size() != 64) return false;
++            for (size_t i = 0; i < 32; ++i) {
++                int hi = hex_val(hex[2 * i]);
++                int lo = hex_val(hex[2 * i + 1]);
++                if (hi < 0 || lo < 0) return false;
++                out[i] = static_cast<uint8_t>((hi << 4) | lo);
++            }
++            return true;
++        };
+ 
+-    std::vector<char> pipeline_data(pipeline_size);
+-    pipeline_cache_file.read(pipeline_data.data(), pipeline_size);
+-    pipeline_cache_file.close();
++        size_t preloaded_shaders = 0;
++        for (const auto &entry : fs::directory_iterator(state.shaders_path)) {
++            if (!entry.is_regular_file()) continue;
++            const std::string filename = entry.path().filename().string();
++            if (!filename.starts_with(prefix) || !filename.ends_with(suffix)) continue;
++            const size_t stem_len = filename.length() - suffix.length();
++            const std::string stem = filename.substr(prefix.length(), stem_len - prefix.length());
++            if (stem.length() != 64 + 1 + 64 || stem[64] != '-') continue;
++
++            Sha256Hash prog_hash{}, inputs_hash{};
++            if (!parse_hex64(stem.substr(0, 64), prog_hash) || !parse_hex64(stem.substr(65, 64), inputs_hash))
++                continue;
++
++            Sha256Hash lookup_key = prog_hash;
++            for (size_t i = 0; i < 32; ++i) {
++                lookup_key[i] ^= inputs_hash[i];
++            }
+ 
+-    vk::PipelineCacheCreateInfo cache_info{
+-        .initialDataSize = pipeline_size,
+-        .pInitialData = pipeline_data.data()
+-    };
++            {
++                std::lock_guard<std::mutex> guard(shaders_mutex);
++                if (shaders.find(lookup_key) != shaders.end()) continue;
++            }
+ 
+-    state.device.destroyPipelineCache(pipeline_cache);
+-    pipeline_cache = state.device.createPipelineCache(cache_info);
+-    LOG_INFO("Pipeline cache read and loaded");
++            const std::vector<uint32_t> source = renderer::pre_load_shader_spirv(entry.path());
++            if (source.empty()) continue;
++
++            vk::ShaderModuleCreateInfo shader_info{
++                .codeSize = sizeof(uint32_t) * source.size(),
++                .pCode = source.data()
++            };
++
++            try {
++                vk::ShaderModule shader = state.device.createShaderModule(shader_info);
++                std::lock_guard<std::mutex> guard(shaders_mutex);
++                shaders[lookup_key] = shader;
++                preloaded_shaders++;
++            } catch (const std::exception &e) {
++                LOG_WARN("Failed to create preloaded shader module from {}: {}", filename, e.what());
++            }
++        }
++        LOG_INFO("Preloaded {} shader modules into memory", preloaded_shaders);
++    }
++
++    // Preload and compile pipelines from pipeline-recipes-vk13.dat
++    read_pipeline_recipes();
+ }
+ 
+ void PipelineCache::save_pipeline_cache() {
+@@ -353,9 +422,10 @@ void PipelineCache::save_pipeline_cache() {
+     }
+     renderer::save_shaders_cache_hashs(state, shader_cache_copy);
+ 
++    save_pipeline_recipes();
++
+     const std::vector<uint8_t> pipeline_data = state.device.getPipelineCacheData(pipeline_cache);
+     if (pipeline_data.empty())
+-        // No pipeline was created
+         return;
+ 
+     const std::string pipeline_cache_name = fmt::format("pipeline-cache-vk{}.dat", shader::CURRENT_VERSION);
+@@ -383,6 +453,168 @@ void PipelineCache::save_pipeline_cache() {
+     LOG_INFO("Pipeline cache saved");
+ }
+ 
++void PipelineCache::save_pipeline_recipes() {
++    if (pipeline_recipes.empty())
++        return;
++
++    const std::string recipe_name = fmt::format("pipeline-recipes-vk{}.dat", shader::CURRENT_VERSION);
++    const fs::path path = state.shaders_path / recipe_name;
++
++    std::ofstream file(path, std::ios::out | std::ios::binary | std::ios::trunc);
++    if (!file.is_open())
++        return;
++
++    LOG_INFO("Saving pipeline recipes ({} recipes)...", pipeline_recipes.size());
++
++    auto write_raw = [&]<typename T>(const T &val) {
++        file.write(reinterpret_cast<const char *>(&val), sizeof(T));
++    };
++
++    write_raw(pipeline_recipes_magic);
++    write_raw(static_cast<uint32_t>(pipeline_recipes.size()));
++
++    for (const auto &[hash, r] : pipeline_recipes) {
++        write_raw(r.pipeline_hash);
++        write_raw(r.render_pass_key);
++        write_raw(r.primitive);
++
++        uint32_t rec_len = static_cast<uint32_t>(r.record_data.size());
++        write_raw(rec_len);
++        if (rec_len > 0) {
++            file.write(reinterpret_cast<const char *>(r.record_data.data()), rec_len);
++        }
++
++        write_raw(r.blending);
++        write_raw(r.vert_program_hash);
++        write_raw(r.vert_inputs_hash);
++        write_raw(r.vert_lookup_key);
++        write_raw(r.vert_texture_count);
++
++        uint32_t attr_count = static_cast<uint32_t>(r.attributes.size());
++        write_raw(attr_count);
++        if (attr_count > 0) {
++            file.write(reinterpret_cast<const char *>(r.attributes.data()), attr_count * sizeof(SceGxmVertexAttribute));
++        }
++
++        uint32_t stream_count = static_cast<uint32_t>(r.streams.size());
++        write_raw(stream_count);
++        if (stream_count > 0) {
++            file.write(reinterpret_cast<const char *>(r.streams.data()), stream_count * sizeof(SceGxmVertexStream));
++        }
++
++        uint32_t info_count = static_cast<uint32_t>(r.attribute_infos.size());
++        write_raw(info_count);
++        for (const auto &pair : r.attribute_infos) {
++            write_raw(pair.first);
++            write_raw(pair.second);
++        }
++
++        write_raw(r.frag_program_hash);
++        write_raw(r.frag_inputs_hash);
++        write_raw(r.frag_lookup_key);
++        write_raw(r.frag_texture_count);
++        write_raw(r.is_frag_color_used);
++        write_raw(r.has_no_effect);
++        write_raw(r.frag_has_no_output);
++        write_raw(r.is_maskupdate);
++    }
++    file.close();
++    LOG_INFO("Pipeline recipes saved");
++}
++
++void PipelineCache::read_pipeline_recipes() {
++    const std::string recipe_name = fmt::format("pipeline-recipes-vk{}.dat", shader::CURRENT_VERSION);
++    const fs::path path = state.shaders_path / recipe_name;
++
++    std::ifstream file(path, std::ios::in | std::ios::binary);
++    if (!file.is_open())
++        return;
++
++    auto read_raw = [&]<typename T>(T &val) {
++        file.read(reinterpret_cast<char *>(&val), sizeof(T));
++    };
++
++    uint32_t magic = 0;
++    read_raw(magic);
++    if (magic != pipeline_recipes_magic) {
++        LOG_WARN("Pipeline recipes file has invalid magic, skipping");
++        return;
++    }
++
++    uint32_t count = 0;
++    read_raw(count);
++    LOG_INFO("Found {} pipeline recipes to precompile...", count);
++
++    size_t precompiled_count = 0;
++    for (uint32_t i = 0; i < count; ++i) {
++        PipelineRecipe r;
++        read_raw(r.pipeline_hash);
++        read_raw(r.render_pass_key);
++        read_raw(r.primitive);
++
++        uint32_t rec_len = 0;
++        read_raw(rec_len);
++        if (rec_len > 0) {
++            r.record_data.resize(rec_len);
++            file.read(reinterpret_cast<char *>(r.record_data.data()), rec_len);
++        }
++
++        read_raw(r.blending);
++        read_raw(r.vert_program_hash);
++        read_raw(r.vert_inputs_hash);
++        read_raw(r.vert_lookup_key);
++        read_raw(r.vert_texture_count);
++
++        uint32_t attr_count = 0;
++        read_raw(attr_count);
++        if (attr_count > 0) {
++            r.attributes.resize(attr_count);
++            file.read(reinterpret_cast<char *>(r.attributes.data()), attr_count * sizeof(SceGxmVertexAttribute));
++        }
++
++        uint32_t stream_count = 0;
++        read_raw(stream_count);
++        if (stream_count > 0) {
++            r.streams.resize(stream_count);
++            file.read(reinterpret_cast<char *>(r.streams.data()), stream_count * sizeof(SceGxmVertexStream));
++        }
++
++        uint32_t info_count = 0;
++        read_raw(info_count);
++        r.attribute_infos.resize(info_count);
++        for (uint32_t j = 0; j < info_count; ++j) {
++            read_raw(r.attribute_infos[j].first);
++            read_raw(r.attribute_infos[j].second);
++        }
++
++        read_raw(r.frag_program_hash);
++        read_raw(r.frag_inputs_hash);
++        read_raw(r.frag_lookup_key);
++        read_raw(r.frag_texture_count);
++        read_raw(r.is_frag_color_used);
++        read_raw(r.has_no_effect);
++        read_raw(r.frag_has_no_output);
++        read_raw(r.is_maskupdate);
++
++        pipeline_recipes[r.pipeline_hash] = r;
++
++        vk::Pipeline pipeline = compile_pipeline_from_recipe(r);
++        if (pipeline) {
++            pipelines[r.pipeline_hash] = pipeline;
++            precompiled_count++;
++        }
++    }
++    LOG_INFO("Successfully precompiled {}/{} pipelines from recipes", precompiled_count, count);
++}
++
++void PipelineCache::drain_async_compilations() {
++    if (!use_async_compilation)
++        return;
++    while (pipeline_compile_queue.size_approx() > 0) {
++        std::this_thread::sleep_for(std::chrono::milliseconds(2));
++    }
++}
++
+ void PipelineCache::cleanup() {
+     // stop threads
+     if (use_async_compilation)
+@@ -443,6 +675,9 @@ void PipelineCache::cleanup() {
+     state.device.destroy(pipeline_cache);
+     pipeline_cache = nullptr;
+ 
++    pipeline_recipes.clear();
++    render_pass_keys.clear();
++
+     next_pipeline_cache_save = std::numeric_limits<uint64_t>::max();
+     nb_worker_threads = 0;
+ }
+@@ -615,6 +850,7 @@ vk::RenderPass PipelineCache::retrieve_render_pass(vk::Format format, bool force
+ 
+     if (it != render_passes_map.end()) {
+         port_trace::register_render_pass(reinterpret_cast<std::uintptr_t>(static_cast<VkRenderPass>(it->second)), is_color_transient, force_load, force_store, no_color);
++        render_pass_keys[static_cast<VkRenderPass>(it->second)] = { format, force_load, force_store, is_color_transient, no_color };
+         return it->second;
+     }
+ 
+@@ -752,6 +988,7 @@ vk::RenderPass PipelineCache::retrieve_render_pass(vk::Format format, bool force
+     vk::RenderPass pass = state.device.createRenderPass(pass_info);
+     render_passes_map[format] = pass;
+     port_trace::register_render_pass(reinterpret_cast<std::uintptr_t>(static_cast<VkRenderPass>(pass)), is_color_transient, force_load, force_store, no_color);
++    render_pass_keys[static_cast<VkRenderPass>(pass)] = { format, force_load, force_store, is_color_transient, no_color };
+ 
+     return pass;
+ }
+@@ -883,7 +1120,7 @@ void PipelineCache::compiler_thread(MemState &mem) {
+             // use this as an instruction to stop the thread
+             break;
+ 
+-        vk::Pipeline pipeline = compile_pipeline(request->type, request->render_pass, *request->vertex_program_gxm, *request->fragment_program_gxm, *request->get_record(), request->hints, mem);
++        vk::Pipeline pipeline = compile_pipeline(request->type, request->render_pass, *request->vertex_program_gxm, *request->fragment_program_gxm, *request->get_record(), request->hints, mem, request->pipeline_key);
+         *request->pipeline = pipeline;
+ 
+         request->vertex_program_gxm->compile_threads_on.fetch_sub(1, std::memory_order_release);
+@@ -907,7 +1144,7 @@ static vk::StencilOpState convert_op_state(const GxmStencilStateOp &state) {
+     };
+ }
+ 
+-vk::Pipeline PipelineCache::compile_pipeline(SceGxmPrimitiveType type, vk::RenderPass render_pass, const SceGxmVertexProgram &vertex_program_gxm, const SceGxmFragmentProgram &fragment_program_gxm, const GxmRecordState &record, const shader::Hints &hints, MemState &mem) {
++vk::Pipeline PipelineCache::compile_pipeline(SceGxmPrimitiveType type, vk::RenderPass render_pass, const SceGxmVertexProgram &vertex_program_gxm, const SceGxmFragmentProgram &fragment_program_gxm, const GxmRecordState &record, const shader::Hints &hints, MemState &mem, uint64_t pipeline_key) {
+     const VertexProgram &vertex_program = *vertex_program_gxm.renderer_data;
+     const SceGxmProgram *gxm_fragment_shader = fragment_program_gxm.program.get(mem);
+     const VKFragmentProgram &fragment_program = *reinterpret_cast<VKFragmentProgram *>(
+@@ -1042,9 +1279,273 @@ vk::Pipeline PipelineCache::compile_pipeline(SceGxmPrimitiveType type, vk::Rende
+         return nullptr;
+     }
+ 
++    if (pipeline_key != 0) {
++        const Sha256Hash vert_inputs_hash = renderer::get_shader_inputs_hash(shader::Target::SpirVVulkan, *vertex_program_gxm.program.get(mem), state.features, hints, fragment_program_gxm.is_maskupdate);
++        Sha256Hash vert_lookup_key = vertex_program.hash;
++        for (size_t i = 0; i < 32; ++i) vert_lookup_key[i] ^= vert_inputs_hash[i];
++
++        const Sha256Hash frag_inputs_hash = renderer::get_shader_inputs_hash(shader::Target::SpirVVulkan, *gxm_fragment_shader, state.features, hints, fragment_program_gxm.is_maskupdate);
++        Sha256Hash frag_lookup_key = fragment_program.hash;
++        for (size_t i = 0; i < 32; ++i) frag_lookup_key[i] ^= frag_inputs_hash[i];
++
++        PipelineRecipe recipe;
++        recipe.pipeline_hash = pipeline_key;
++        auto rk_it = render_pass_keys.find(static_cast<VkRenderPass>(render_pass));
++        if (rk_it != render_pass_keys.end()) {
++            recipe.render_pass_key = rk_it->second;
++        }
++        recipe.primitive = static_cast<uint32_t>(type);
++        recipe.record_data.assign(reinterpret_cast<const uint8_t *>(&record), reinterpret_cast<const uint8_t *>(&record) + record_pipeline_len);
++        recipe.blending = fragment_program.blending;
++        recipe.vert_program_hash = vertex_program.hash;
++        recipe.vert_inputs_hash = vert_inputs_hash;
++        recipe.vert_lookup_key = vert_lookup_key;
++        recipe.vert_texture_count = vertex_program.texture_count;
++        recipe.attributes = vertex_program_gxm.attributes;
++        recipe.streams = vertex_program_gxm.streams;
++        recipe.attribute_infos.assign(vertex_program.attribute_infos.begin(), vertex_program.attribute_infos.end());
++
++        recipe.frag_program_hash = fragment_program.hash;
++        recipe.frag_inputs_hash = frag_inputs_hash;
++        recipe.frag_lookup_key = frag_lookup_key;
++        recipe.frag_texture_count = fragment_program.texture_count;
++        recipe.is_frag_color_used = gxm_fragment_shader->is_frag_color_used();
++        recipe.has_no_effect = gxm_fragment_shader->has_no_effect();
++        recipe.frag_has_no_output = static_cast<bool>(gxm_fragment_shader->program_flags & SCE_GXM_PROGRAM_FLAG_OUTPUT_UNDEFINED);
++        recipe.is_maskupdate = fragment_program_gxm.is_maskupdate;
++
++        pipeline_recipes[pipeline_key] = std::move(recipe);
++    }
++
+     return result.value;
+ }
+ 
++vk::Pipeline PipelineCache::compile_pipeline_from_recipe(const PipelineRecipe &recipe) {
++    vk::ShaderModule vert_module = nullptr;
++    vk::ShaderModule frag_module = nullptr;
++    {
++        std::lock_guard<std::mutex> guard(shaders_mutex);
++        auto it_v = shaders.find(recipe.vert_lookup_key);
++        if (it_v != shaders.end()) vert_module = it_v->second;
++        auto it_f = shaders.find(recipe.frag_lookup_key);
++        if (it_f != shaders.end()) frag_module = it_f->second;
++    }
++    if (!vert_module) {
++        LOG_WARN("Cannot precompile pipeline 0x{:016x}: vertex shader not in cache", recipe.pipeline_hash);
++        return nullptr;
++    }
++
++    static thread_local std::vector<vk::VertexInputBindingDescription> binding_descr;
++    static thread_local std::vector<vk::VertexInputAttributeDescription> attr_descr;
++    binding_descr.clear();
++    attr_descr.clear();
++
++    std::map<uint32_t, shader::usse::AttributeInformation> attr_map;
++    for (const auto &pair : recipe.attribute_infos) {
++        attr_map[pair.first] = pair.second;
++    }
++
++    uint32_t used_streams = 0;
++    for (const SceGxmVertexAttribute &attribute : recipe.attributes) {
++        if (!attr_map.contains(attribute.regIndex))
++            continue;
++        used_streams |= (1 << attribute.streamIndex);
++        SceGxmAttributeFormat attribute_format = attribute.format;
++        shader::usse::AttributeInformation info = attr_map.at(attribute.regIndex);
++
++        uint8_t component_count = attribute.componentCount;
++        uint32_t array_size = 1;
++        uint32_t array_element_size = 0;
++        vk::Format format;
++        if (info.regformat) {
++            component_count = info.component_count;
++            switch (info.gxm_type) {
++            case SCE_GXM_PARAMETER_TYPE_U8:
++            case SCE_GXM_PARAMETER_TYPE_S8:
++            case SCE_GXM_PARAMETER_TYPE_C10:
++                attribute_format = SCE_GXM_ATTRIBUTE_FORMAT_U8;
++                break;
++            case SCE_GXM_PARAMETER_TYPE_U16:
++            case SCE_GXM_PARAMETER_TYPE_S16:
++            case SCE_GXM_PARAMETER_TYPE_F16:
++                attribute_format = SCE_GXM_ATTRIBUTE_FORMAT_U16;
++                break;
++            default:
++                attribute_format = SCE_GXM_ATTRIBUTE_FORMAT_UNTYPED;
++                break;
++            }
++            if (info.gxm_type == SCE_GXM_PARAMETER_TYPE_C10)
++                component_count = (component_count * 10 + 7) / 8;
++            if (component_count > 4) {
++                array_size = (component_count + 3) / 4;
++                array_element_size = 4 * gxm::attribute_format_size(attribute_format);
++                component_count = 4;
++            }
++            format = translate_attribute_format(attribute_format, component_count, true, false);
++            if (component_count == 3 && unsupported_rgb_vertex_attribute_formats.contains(format)) {
++                component_count = 4;
++                format = translate_attribute_format(attribute_format, component_count, true, false);
++            }
++        } else {
++            if (!support_scaled_vertex_attribute)
++                info.is_integer = true;
++            format = translate_attribute_format(attribute_format, component_count, info.is_integer, info.is_signed);
++            if (component_count == 3 && unsupported_rgb_vertex_attribute_formats.contains(format)) {
++                component_count = 4;
++                format = translate_attribute_format(attribute_format, component_count, info.is_integer, info.is_signed);
++            }
++        }
++        for (uint32_t i = 0; i < array_size; i++) {
++            attr_descr.push_back(vk::VertexInputAttributeDescription{
++                .location = static_cast<uint32_t>(info.location + i),
++                .binding = attribute.streamIndex,
++                .format = format,
++                .offset = static_cast<uint32_t>(attribute.offset + i * array_element_size) });
++        }
++    }
++
++    for (unsigned int stream_index = 0; stream_index < SCE_GXM_MAX_VERTEX_STREAMS; stream_index++) {
++        if (!(used_streams & (1 << stream_index)) || stream_index >= recipe.streams.size())
++            continue;
++        const SceGxmVertexStream &stream = recipe.streams[stream_index];
++        const bool is_instanced = gxm::is_stream_instancing(static_cast<SceGxmIndexSource>(stream.indexSource));
++#ifdef __APPLE__
++        const uint32_t stride = align(stream.stride, 4);
++#else
++        const uint32_t stride = stream.stride;
++#endif
++        binding_descr.push_back(vk::VertexInputBindingDescription{
++            .binding = stream_index,
++            .stride = stride,
++            .inputRate = is_instanced ? vk::VertexInputRate::eInstance : vk::VertexInputRate::eVertex });
++    }
++
++    vk::PipelineVertexInputStateCreateInfo vertex_input{};
++    vertex_input.setVertexBindingDescriptions(binding_descr);
++    vertex_input.setVertexAttributeDescriptions(attr_descr);
++
++    if (recipe.record_data.size() < record_pipeline_len) {
++        LOG_WARN("Cannot precompile pipeline 0x{:016x}: record_data too short", recipe.pipeline_hash);
++        return nullptr;
++    }
++    const GxmRecordState &record = *reinterpret_cast<const GxmRecordState *>(recipe.record_data.data());
++
++    vk::PipelineShaderStageCreateInfo vertex_shader{
++        .stage = vk::ShaderStageFlagBits::eVertex,
++        .module = vert_module,
++        .pName = "main_vs"
++    };
++
++    const vk::SpecializationInfo *spec_info = nullptr;
++    if (state.features.should_use_shader_interlock() && recipe.is_frag_color_used) {
++        spec_info = record.is_gamma_corrected ? &srgb_info_true : &srgb_info_false;
++    }
++    vk::PipelineShaderStageCreateInfo fragment_shader{
++        .stage = vk::ShaderStageFlagBits::eFragment,
++        .module = frag_module ? frag_module : nullptr,
++        .pName = "main_fs",
++        .pSpecializationInfo = spec_info
++    };
++    const vk::PipelineShaderStageCreateInfo shader_stages[] = { vertex_shader, fragment_shader };
++
++    const bool is_fragment_disabled = (record.front_side_fragment_program_mode == SCE_GXM_FRAGMENT_PROGRAM_DISABLED || recipe.has_no_effect || !frag_module);
++    const uint32_t shader_stage_count = is_fragment_disabled ? 1U : 2U;
++
++    const vk::PipelineInputAssemblyStateCreateInfo input_assembly{
++        .topology = translate_primitive(static_cast<SceGxmPrimitiveType>(recipe.primitive))
++    };
++
++    const bool two_sided = (record.two_sided == SCE_GXM_TWO_SIDED_ENABLED);
++    const bool use_shader_interlock = state.features.support_shader_interlock && recipe.is_frag_color_used;
++
++    const vk::PipelineRasterizationStateCreateInfo rasterizer{
++        .polygonMode = translate_polygon_mode(record.front_polygon_mode),
++        .cullMode = translate_cull_mode(record.cull_mode),
++        .frontFace = vk::FrontFace::eCounterClockwise,
++        .depthBiasEnable = VK_TRUE,
++        .lineWidth = 1.0f
++    };
++    const vk::PipelineMultisampleStateCreateInfo multisampling{
++        .rasterizationSamples = vk::SampleCountFlagBits::e1
++    };
++    const vk::PipelineDepthStencilStateCreateInfo ds_info{
++        .depthTestEnable = VK_TRUE,
++        .depthWriteEnable = (record.front_depth_write_mode == SCE_GXM_DEPTH_WRITE_ENABLED),
++        .depthCompareOp = translate_depth_func(record.front_depth_func),
++        .depthBoundsTestEnable = VK_FALSE,
++        .stencilTestEnable = VK_TRUE,
++        .front = convert_op_state(record.front_stencil_state_op),
++        .back = convert_op_state(two_sided ? record.back_stencil_state_op : record.front_stencil_state_op)
++    };
++
++    vk::PipelineColorBlendStateCreateInfo color_blending{};
++    if (support_coherent_framebuffer_fetch && recipe.is_frag_color_used)
++        color_blending.flags = vk::PipelineColorBlendStateCreateFlagBits::eRasterizationOrderAttachmentAccessEXT;
++
++    if (is_fragment_disabled || recipe.frag_has_no_output || use_shader_interlock) {
++        static const vk::PipelineColorBlendAttachmentState no_blending = {
++            .blendEnable = VK_FALSE,
++            .colorWriteMask = vk::ColorComponentFlags()
++        };
++        color_blending.setAttachments(no_blending);
++    } else {
++        color_blending.setAttachments(recipe.blending);
++    }
++
++    uint16_t vt = recipe.vert_texture_count > 16 ? 16 : recipe.vert_texture_count;
++    uint16_t ft = recipe.frag_texture_count > 16 ? 16 : recipe.frag_texture_count;
++    vk::PipelineLayout pipeline_layout = pipeline_layouts[vt][ft];
++
++    const std::array dynamic_states = {
++        vk::DynamicState::eViewport,
++        vk::DynamicState::eScissor,
++        vk::DynamicState::eStencilCompareMask,
++        vk::DynamicState::eStencilReference,
++        vk::DynamicState::eStencilWriteMask,
++        vk::DynamicState::eDepthBias,
++        vk::DynamicState::eLineWidth,
++    };
++    vk::PipelineDynamicStateCreateInfo dynamic_info{};
++    dynamic_info.setDynamicStates(dynamic_states);
++    if (!state.physical_device_features.wideLines)
++        dynamic_info.dynamicStateCount--;
++
++    vk::PipelineViewportStateCreateInfo viewport{
++        .viewportCount = 1,
++        .scissorCount = 1
++    };
++
++    vk::RenderPass render_pass = retrieve_render_pass(recipe.render_pass_key.format, recipe.render_pass_key.force_load, recipe.render_pass_key.force_store, recipe.render_pass_key.is_color_transient, recipe.render_pass_key.no_color);
++
++    vk::GraphicsPipelineCreateInfo pipeline_info{
++        .stageCount = shader_stage_count,
++        .pStages = shader_stages,
++        .pVertexInputState = &vertex_input,
++        .pInputAssemblyState = &input_assembly,
++        .pViewportState = &viewport,
++        .pRasterizationState = &rasterizer,
++        .pMultisampleState = &multisampling,
++        .pDepthStencilState = &ds_info,
++        .pColorBlendState = &color_blending,
++        .pDynamicState = &dynamic_info,
++        .layout = pipeline_layout,
++        .renderPass = render_pass,
++        .subpass = 0
++    };
++
++    try {
++        const auto result = state.device.createGraphicsPipeline(pipeline_cache, pipeline_info);
++        if (result.result != vk::Result::eSuccess) {
++            LOG_WARN("Failed to precreate pipeline 0x{:016x}", recipe.pipeline_hash);
++            return nullptr;
++        }
++        return result.value;
++    } catch (const std::exception &e) {
++        LOG_WARN("Exception precreating pipeline 0x{:016x}: {}", recipe.pipeline_hash, e.what());
++        return nullptr;
++    }
++}
++
+ vk::Pipeline PipelineCache::retrieve_pipeline(VKContext &context, SceGxmPrimitiveType &type, bool consider_for_async, MemState &mem) {
+     const GxmRecordState &record = context.record;
+     // get the hash of the current context
+@@ -1107,7 +1608,8 @@ vk::Pipeline PipelineCache::retrieve_pipeline(VKContext &context, SceGxmPrimitiv
+             .render_pass = render_pass,
+             .vertex_program_gxm = &vertex_program_gxm,
+             .fragment_program_gxm = &fragment_program_gxm,
+-            .hints = context.shader_hints
++            .hints = context.shader_hints,
++            .pipeline_key = key
+         };
+         memcpy(request->record_data, &record, record_pipeline_len);
+         it->second = pipeline_compiling;
+@@ -1121,7 +1623,7 @@ vk::Pipeline PipelineCache::retrieve_pipeline(VKContext &context, SceGxmPrimitiv
+         return nullptr;
+     } else {
+         // can't wait, compile it right now
+-        vk::Pipeline result = compile_pipeline(type, render_pass, vertex_program_gxm, fragment_program_gxm, record, context.shader_hints, mem);
++        vk::Pipeline result = compile_pipeline(type, render_pass, vertex_program_gxm, fragment_program_gxm, record, context.shader_hints, mem, key);
+ 
+         const auto time_s = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+         next_pipeline_cache_save = time_s + pipeline_cache_save_delay;
+@@ -1148,4 +1650,45 @@ vk::ShaderModule PipelineCache::precompile_shader(const Sha256Hash &hash, bool s
+     // vk{ver}-{prog}.spv cache files are ignored.
+     return nullptr;
+ }
++
++vk::ShaderModule PipelineCache::precompile_shader(const Sha256Hash &hash, const SceGxmProgram &program, const shader::Hints &hints, bool maskupdate) {
++    const Sha256Hash inputs_hash = renderer::get_shader_inputs_hash(shader::Target::SpirVVulkan, program, state.features, hints, maskupdate);
++    Sha256Hash lookup_key = hash;
++    for (size_t i = 0; i < 32; ++i) {
++        lookup_key[i] ^= inputs_hash[i];
++    }
++
++    const vk::ShaderModule shader_compiling = std::bit_cast<vk::ShaderModule>(~0ULL);
++    {
++        std::lock_guard<std::mutex> guard(shaders_mutex);
++        auto it = shaders.find(lookup_key);
++        if (it != shaders.end() && it->second != nullptr && it->second != shader_compiling) {
++            return it->second;
++        }
++    }
++
++    const std::string shader_version = fmt::format("vk{}", shader::CURRENT_VERSION);
++    shader::usse::SpirvCode source = load_spirv_shader(program, state.features, true, hints, maskupdate, state.shaders_path, state.shaders_log_path, shader_version, true);
++    if (source.empty()) {
++        return nullptr;
++    }
++
++    const uint64_t spirv_hash = port_trace::digest(source.data(), sizeof(uint32_t) * source.size());
++    port_trace::register_spirv(hash, spirv_hash);
++
++    vk::ShaderModuleCreateInfo shader_info{
++        .codeSize = sizeof(uint32_t) * source.size(),
++        .pCode = source.data()
++    };
++
++    try {
++        vk::ShaderModule shader = state.device.createShaderModule(shader_info);
++        std::lock_guard<std::mutex> guard(shaders_mutex);
++        shaders[lookup_key] = shader;
++        return shader;
++    } catch (const std::exception &e) {
++        LOG_WARN("Failed to create precompiled shader module: {}", e.what());
++        return nullptr;
++    }
++}
+ } // namespace renderer::vulkan

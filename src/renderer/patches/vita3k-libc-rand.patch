@@ -1,0 +1,159 @@
+diff --git a/vita3k/kernel/src/load_self.cpp b/vita3k/kernel/src/load_self.cpp
+index 077457b6..5fd8f0fd 100644
+--- a/vita3k/kernel/src/load_self.cpp
++++ b/vita3k/kernel/src/load_self.cpp
+@@ -35,6 +35,7 @@
+ #include <self.h>
+ 
+ #include <cassert>
++#include <cstdlib>
+ #include <cstring>
+ #include <fstream>
+ #include <iomanip>
+@@ -49,6 +50,24 @@ static constexpr uint32_t NID_PROCESS_PARAM = 0x70FBA1E7;
+ 
+ static constexpr bool LOG_MODULE_LOADING = false;
+ 
++/* `SceLibc`'s `srand` (0x3AAD41B0) and `rand` (0xC0883865).
++ *
++ * A default run resolves these two imports into LLE `libc.suprx`, which is right: the console's own
++ * code is the best reference for them. They are left *unresolved* instead when the generator has to
++ * be synchronised with the recompiled runtime (`W2048_RAND_SEED` or `W2048_TRACE_RAND` is set), so
++ * the eboot's import stubs stay `svc #0` and reach the HLE exports in SceLibc.cpp - which implement
++ * the same LCG as `libc.suprx` with an environment seed, because an LLE libc seeds itself from the
++ * guest clock and cannot be re-anchored. Only the eboot's stubs are affected: calls made *inside*
++ * libc.suprx keep using its own copy, which is why the switch is opt-in. (D63) */
++static constexpr uint32_t NID_LIBC_SRAND = 0x3AAD41B0;
++static constexpr uint32_t NID_LIBC_RAND = 0xC0883865;
++
++static bool synchronised_rng_requested() {
++    static const bool requested = std::getenv("W2048_RAND_SEED") != nullptr
++        || std::getenv("W2048_TRACE_RAND") != nullptr;
++    return requested;
++}
++
+ struct VarImportsHeader {
+     uint32_t unk : 4; // Must be zero
+     uint32_t reloc_data_size : 24; // Size of Relocation data in bytes, includes this header.
+@@ -270,6 +289,13 @@ static bool load_func_exports(SceKernelModuleInfo *kernel_module_info, const uin
+             continue;
+         }
+ 
++        if (synchronised_rng_requested() && (nid == NID_LIBC_SRAND || nid == NID_LIBC_RAND)) {
++            // Leave the export unregistered so the eboot's stub stays an HLE trap; see above.
++            if (kernel.debugger.log_exports)
++                LOG_DEBUG("\tNID {} ({}) routed to HLE for a synchronised RNG", log_hex(nid), import_name(nid));
++            continue;
++        }
++
+         // Only the library that actually took the plain NID entry may drop it again.
+         if (kernel.export_nids.emplace(nid, entry.address()).second)
+             kernel.export_nid_owners.insert_or_assign(nid, library_nid);
+diff --git a/vita3k/modules/SceLibc/SceLibc.cpp b/vita3k/modules/SceLibc/SceLibc.cpp
+index e9ac13b7..2bed8fb9 100644
+--- a/vita3k/modules/SceLibc/SceLibc.cpp
++++ b/vita3k/modules/SceLibc/SceLibc.cpp
+@@ -17,12 +17,16 @@
+ 
+ #include <module/module.h>
+ 
++#include <cpu/functions.h>
+ #include <io/functions.h>
+ #include <kernel/state.h>
+ #include <util/lock_and_find.h>
+ #include <util/log.h>
+ #include <util/tracy.h>
+ 
++#include <cstdio>
++#include <cstdlib>
++
+ #include <dlmalloc.h>
+ #include <v3kprintf.h>
+ 
+@@ -1028,9 +1032,63 @@ EXPORT(int, quick_exit) {
+     return UNIMPLEMENTED();
+ }
+ 
++/* `srand`/`rand`: the console's `SceLibc` generator, not the host C library's.
++ *
++ * A default run resolves the eboot's `SceLibc` imports into LLE `libc.suprx`, so these two exports
++ * are never reached and what they answer does not matter. When the generator has to be
++ * synchronised with the recompiled runtime (`load_self.cpp` leaves the LLE exports unregistered
++ * while `W2048_RAND_SEED` or `W2048_TRACE_RAND` is set), they *are* reached, and then the only
++ * correct answer is the algorithm compiled into `libc.suprx`: Knuth's 64-bit MMIX LCG
++ * `state = state * 0x5851f42d4c957f2d + 1`, returning bits [62:32], from a 64-bit state whose
++ * `.data` value is 1 (`srand` at 0x81003274, `rand` at 0x81002e9c, state at 0x8103d0a8) - the same
++ * numbers `src/runtime/hle.c` draws.
++ *
++ * `W2048_RAND_SEED=<uint32>` re-anchors the stream: the state starts at that seed and every `srand`
++ * resets it there, so the guest's clock-derived seed at boot is ignored and both producers pick the
++ * same attract-mode track and ship. `W2048_TRACE_RAND=1` logs each call with the caller's link
++ * register, which names the call site (`lr=0x812bd0cf` track, `lr=0x812bd32f` ship). (D63) */
++constexpr uint64_t sce_libc_rand_mult = 0x5851f42d4c957f2dULL;
++
++static uint64_t sce_libc_rand_state = 1;
++static bool sce_libc_rand_config_read = false;
++static bool sce_libc_rand_seed_set = false;
++static uint32_t sce_libc_rand_seed = 0;
++static bool sce_libc_rand_trace = false;
++static uint64_t sce_libc_srand_seq = 0;
++static uint64_t sce_libc_rand_seq = 0;
++
++static void sce_libc_rand_config() {
++    if (sce_libc_rand_config_read)
++        return;
++    sce_libc_rand_config_read = true;
++    sce_libc_rand_trace = std::getenv("W2048_TRACE_RAND") != nullptr;
++    if (const char *const env = std::getenv("W2048_RAND_SEED")) {
++        char *end = nullptr;
++        const unsigned long long value = std::strtoull(env, &end, 0);
++        if (*env != '\0' && end && *end == '\0' && value <= 0xFFFFFFFFULL) {
++            sce_libc_rand_seed_set = true;
++            sce_libc_rand_seed = static_cast<uint32_t>(value);
++            sce_libc_rand_state = static_cast<uint64_t>(sce_libc_rand_seed);
++        }
++    }
++}
++
++static uint32_t sce_libc_rand_next() {
++    sce_libc_rand_state = sce_libc_rand_state * sce_libc_rand_mult + 1ULL;
++    return static_cast<uint32_t>(sce_libc_rand_state >> 32) & 0x7FFFFFFFu;
++}
++
+ EXPORT(int, rand) {
+     TRACY_FUNC(rand);
+-    return UNIMPLEMENTED();
++    sce_libc_rand_config();
++    const uint32_t value = sce_libc_rand_next();
++    if (sce_libc_rand_trace) {
++        const ThreadStatePtr thread = emuenv.kernel.get_thread(thread_id);
++        const uint32_t lr = thread ? read_lr(*thread->cpu) : 0;
++        std::fprintf(stderr, "[RAND] rand  #%llu lr=0x%08x val=%u\n",
++            static_cast<unsigned long long>(++sce_libc_rand_seq), lr, value);
++    }
++    return static_cast<int>(value);
+ }
+ 
+ EXPORT(int, rand_r) {
+@@ -1151,9 +1209,18 @@ EXPORT(int, sprintf_s) {
+     return UNIMPLEMENTED();
+ }
+ 
+-EXPORT(int, srand) {
+-    TRACY_FUNC(srand);
+-    return UNIMPLEMENTED();
++EXPORT(int, srand, int seed) {
++    TRACY_FUNC(srand, seed);
++    sce_libc_rand_config();
++    const uint32_t applied = sce_libc_rand_seed_set ? sce_libc_rand_seed : static_cast<uint32_t>(seed);
++    sce_libc_rand_state = static_cast<uint64_t>(applied);
++    if (sce_libc_rand_trace) {
++        const ThreadStatePtr thread = emuenv.kernel.get_thread(thread_id);
++        const uint32_t lr = thread ? read_lr(*thread->cpu) : 0;
++        std::fprintf(stderr, "[RAND] srand #%llu lr=0x%08x seed=%u (effective=%u)\n",
++            static_cast<unsigned long long>(++sce_libc_srand_seq), lr, static_cast<uint32_t>(seed), applied);
++    }
++    return 0;
+ }
+ 
+ EXPORT(int, sscanf) {

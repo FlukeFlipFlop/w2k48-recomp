@@ -1,0 +1,59 @@
+diff --git a/vita3k/ctrl/src/ctrl.cpp b/vita3k/ctrl/src/ctrl.cpp
+index 06e549d1..79610d01 100644
+--- a/vita3k/ctrl/src/ctrl.cpp
++++ b/vita3k/ctrl/src/ctrl.cpp
+@@ -26,6 +26,45 @@
+ #include <touch/functions.h>
+ #include <util/log.h>
+ 
++#include <algorithm>
++#include <cstdlib>
++#include <cstring>
++
++/* `W2048_AUTO_PRESS=<button>:<first vblank>:<last vblank>[,<period>]` presses one pad button, on for
++ * half of every `period` vblanks (default 30), inside a window of guest frames.
++ *
++ * The boot movie can only be left by an input action: `Intro_Definition_US.xml` gives the
++ * `Boot Intro Movie` screen `front screen press` / `start press` / `circle press` redirects to
++ * `Load Save Bootup`, and its `AutoRedirect` only enables when the player reports the movie
++ * finished. Nothing on the host side can take that path for it - the movie is a member of
++ * `data.psarc`, which the guest parses itself, so its name never reaches an HLE file call, and a
++ * denied `sceMp4`/`sceAvdec` import leaves the demux thread spinning while the main thread waits.
++ * An unattended run needs ~80 s of the 6-7 minutes it takes to reach the attract race; this is the
++ * game's own skip, driven from the only layer that can drive it. */
++static void w2048_auto_press(EmuEnvState &emuenv, SceUInt32 &buttons) {
++    static const char *const spec = std::getenv("W2048_AUTO_PRESS");
++    if (!spec || !*spec)
++        return;
++
++    static const char *const first_ptr = std::strchr(spec, ':');
++    static const int first = first_ptr ? std::atoi(first_ptr + 1) : 0;
++    static const char *const last_ptr = first_ptr ? std::strchr(first_ptr + 1, ':') : nullptr;
++    static const int last = last_ptr ? std::atoi(last_ptr + 1) : 0;
++    static const char *const period_ptr = std::strchr(spec, ',');
++    static const int period = period_ptr ? std::max(2, std::atoi(period_ptr + 1)) : 30;
++
++    const int frame = static_cast<int>(emuenv.display.vblank_count.load());
++    if (frame < first || frame > last || (frame % period) >= period / 2)
++        return;
++
++    if (std::strncmp(spec, "circle", 6) == 0)
++        buttons |= SCE_CTRL_CIRCLE;
++    else if (std::strncmp(spec, "cross", 5) == 0)
++        buttons |= SCE_CTRL_CROSS;
++    else
++        buttons |= SCE_CTRL_START;
++}
++
+ void update_keyboard_state(EmuEnvState &emuenv, const std::function<bool(input::PhysicalKeyCode)> &key_held) {
+     const auto &cfg = emuenv.cfg;
+     const auto is_pressed = [&](input::PhysicalKeyCode primary, input::PhysicalKeyCode alternate) {
+@@ -355,6 +394,8 @@ static void retrieve_ctrl_data(EmuEnvState &emuenv, int port, bool is_v2, bool n
+         }
+     }
+ 
++    w2048_auto_press(emuenv, buttons);
++
+     reset_axes();
+ }
+ 

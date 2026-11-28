@@ -1,0 +1,37 @@
+# Patches carried against upstream Vita3K (third_party/Vita3K, pinned at d83c0bf6), in apply order.
+# <tag> <file>: port = needed by the renderer port / walker build; reference = only for the reference emulator
+# (Vita3K/ in the investigation workspace). Verified as a chain from pristine HEAD (GUARDRAILS 69).
+port vita3k-recorder.patch
+port vita3k-zero-drain-no-wait.patch
+reference vita3k-calltrace.patch
+reference vita3k-libc-rand.patch
+port vita3k-border-address-mode.patch
+port vita3k-pvrtc-linear-stride.patch
+port vita3k-pvrtc-parallel.patch
+port vita3k-texture-cache-size.patch
+port vita3k-texture-upload-trace.patch
+port vita3k-uniform-snapshot.patch
+port vita3k-texture-protect-order.patch
+port vita3k-texture-edge-pages.patch
+port vita3k-surface-dirty-atomic.patch
+port vita3k-buffer-coherence.patch
+port vita3k-shader-cache-key.patch
+port vita3k-unnormalized-texture.patch
+port vita3k-staging-buffer-growth.patch
+port vita3k-null-index-buffer.patch
+port vita3k-async-cache-save.patch
+port vita3k-texture-lifetime-hazards.patch
+port vita3k-vertex-stream-size.patch
+port vita3k-vulkan-hang-diagnostics.patch
+port vita3k-visibility-trace.patch
+port vita3k-a12-timing.patch
+reference vita3k-auto-press.patch
+port vita3k-vulkan-renderer-init.patch
+port vita3k-build-clang-expected.patch
+port vita3k-capture-trigger.patch
+port vita3k-texture-eviction-bound.patch
+reference vita3k-adhoc-reuseaddr.patch
+port vita3k-externals-only.patch
+port vita3k-shaderlog-optin.patch
+port vita3k-shader-manifest.patch
+port vita3k-shader-key-normalise.patch

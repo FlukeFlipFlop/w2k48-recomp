@@ -1,0 +1,93 @@
+Opt-in texture upload diagnostics in TextureCache (off by default).
+W2048_TRACE_TEXUPLOAD=1 prints one line per upload with the reason (first sight, evicted, dirty_same, changed), format, size, address and ms.
+W2048_PVRT_DUMP_DIR=<dir> saves each distinct PVRTC source (16-byte header + bytes) for the decoder differential.
+Applies to the tree that carries the get_lru_matching change in cache.cpp.
+
+diff --git a/vita3k/renderer/src/texture/cache.cpp b/vita3k/renderer/src/texture/cache.cpp
+index 015829a5..c6b008e2 100644
+--- a/vita3k/renderer/src/texture/cache.cpp
++++ b/vita3k/renderer/src/texture/cache.cpp
+@@ -26,8 +26,13 @@
+ #include <util/log.h>
+ 
+ #include <algorithm>
++#include <chrono>
++#include <cstdio>
++#include <cstdlib>
+ #include <cstring>
++#include <map>
+ #include <numeric>
++#include <set>
+ #if defined(__x86_64__) && !defined(__APPLE__)
+ #include <xxh_x86dispatch.h>
+ #else
+@@ -465,6 +470,24 @@ void TextureCache::upload_texture(const SceGxmTexture &gxm_texture, MemState &me
+                 LOG_ERROR_ONCE("Unhandled non-swizzled PVRT format, please report it to the developers");
+ 
+             texture_data_decompressed.resize(pixels_per_stride * memory_height * 4);
++            // W2048_PVRT_DUMP_DIR=<dir>: save each distinct PVRTC source (header + bytes) for the
++            // decoder differential (tests/pvrt_diff in the task folder). Debug aid, off by default.
++            static const char *const dump_dir = std::getenv("W2048_PVRT_DUMP_DIR");
++            if (dump_dir != nullptr && dump_dir[0] != '\0') {
++                static std::set<uint64_t> dumped;
++                const size_t src_bytes = static_cast<size_t>(pixels_per_stride) * memory_height / 2;
++                const uint64_t key = XXH3_64bits(pixels, src_bytes) ^ (static_cast<uint64_t>(pixels_per_stride) << 40) ^ (static_cast<uint64_t>(memory_height) << 20) ^ base_format;
++                if (dumped.insert(key).second) {
++                    char path[512];
++                    std::snprintf(path, sizeof path, "%s/pvrt_%04zu_%ux%u.bin", dump_dir, dumped.size(), pixels_per_stride, memory_height);
++                    if (FILE *f = std::fopen(path, "wb")) {
++                        const uint32_t header[4] = { static_cast<uint32_t>(base_format), pixels_per_stride, memory_height, static_cast<uint32_t>(src_bytes) };
++                        std::fwrite(header, sizeof header, 1, f);
++                        std::fwrite(pixels, 1, src_bytes, f);
++                        std::fclose(f);
++                    }
++                }
++            }
+             // this actually also unswizzles the texture
+             decompress_compressed_texture(base_format, texture_data_decompressed.data(), pixels, pixels_per_stride, memory_height);
+             bytes_per_pixel = 4;
+@@ -778,11 +801,44 @@ void TextureCache::cache_and_bind_texture(const SceGxmTexture &gxm_texture, MemS
+         if (export_textures && !importing_texture)
+             export_select(gxm_texture);
+ 
++        // W2048_TRACE_TEXUPLOAD=1: one line per upload with why it happened (first sight of this
++        // descriptor; seen before and evicted; cached but the page-dirty flag / hash said changed,
++        // and whether the source bytes really differ from the previous upload of that descriptor).
++        static const bool trace_upload = std::getenv("W2048_TRACE_TEXUPLOAD") != nullptr;
++        static std::set<TextureGxmDataRepr> trace_seen;
++        static std::map<TextureGxmDataRepr, uint64_t> trace_last_hash;
++        std::chrono::steady_clock::time_point trace_t0;
++        const char *trace_reason = "";
++        uint64_t trace_hash = 0;
++        if (trace_upload && !importing_texture) {
++            trace_t0 = std::chrono::steady_clock::now();
++            trace_hash = hash_texture_data(gxm_texture, info->texture_size, mem);
++            const bool was_seen = trace_seen.count(texture_repr) != 0;
++            if (!was_seen)
++                trace_reason = "first";
++            else if (cached_gxm_texture_index == -1)
++                trace_reason = "evicted";
++            else if (trace_last_hash[texture_repr] == trace_hash)
++                trace_reason = "dirty_same";
++            else
++                trace_reason = "changed";
++            trace_seen.insert(texture_repr);
++            trace_last_hash[texture_repr] = trace_hash;
++        }
++
+         if (importing_texture)
+             import_upload_texture();
+         else
+             upload_texture(gxm_texture, mem);
+ 
++        if (trace_upload && !importing_texture) {
++            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - trace_t0).count();
++            std::fprintf(stderr, "texupload: %s fmt=0x%08x type=0x%x %ux%u addr=0x%08x size=%u ms=%.3f hash=%016llx\n", trace_reason,
++                static_cast<unsigned>(gxm::get_format(gxm_texture)), static_cast<unsigned>(gxm_texture.texture_type()),
++                gxm::get_width(gxm_texture), gxm::get_height(gxm_texture), gxm_texture.data_addr << 2, info->texture_size, ms,
++                static_cast<unsigned long long>(trace_hash));
++        }
++
+         if (!info->use_hash) {
+             info->dirty = false;
+             add_protect(mem, range_protect_begin, range_protect_end - range_protect_begin, MemPerm::ReadOnly, [info, texture_repr](Address, bool) {

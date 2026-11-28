@@ -1,0 +1,2461 @@
+diff --git a/vita3k/renderer/include/renderer/shaders.h b/vita3k/renderer/include/renderer/shaders.h
+index f828eda6..0d310404 100644
+--- a/vita3k/renderer/include/renderer/shaders.h
++++ b/vita3k/renderer/include/renderer/shaders.h
+@@ -18,6 +18,7 @@
+ #pragma once
+ 
+ #include <util/fs.h>
++#include <util/hash.h>
+ 
+ #include <cstdint>
+ #include <string>
+@@ -25,6 +26,7 @@
+ 
+ namespace shader {
+ struct Hints;
++enum struct Target;
+ }
+ 
+ struct SceGxmProgram;
+@@ -43,4 +45,8 @@ std::vector<uint32_t> load_spirv_shader(const SceGxmProgram &program, const Feat
+ std::string pre_load_shader_glsl(const fs::path &shader_path);
+ std::vector<uint32_t> pre_load_shader_spirv(const fs::path &shader_path);
+ 
++Sha256Hash get_shader_inputs_hash(shader::Target target, const SceGxmProgram &program, const FeatureState &features, const shader::Hints &hints, bool maskupdate);
++std::string get_shader_cache_key(const std::string &shader_version, const std::string &prog_hash_text, const std::string &inputs_hash_text);
++std::string get_shader_cache_filename(const std::string &shader_version, const SceGxmProgram &program, shader::Target target, const FeatureState &features, const shader::Hints &hints, bool maskupdate, const char *ext);
++
+ } // namespace renderer
+diff --git a/vita3k/renderer/include/renderer/vulkan/surface_cache.h b/vita3k/renderer/include/renderer/vulkan/surface_cache.h
+index 9da36e2e..5e406189 100644
+--- a/vita3k/renderer/include/renderer/vulkan/surface_cache.h
++++ b/vita3k/renderer/include/renderer/vulkan/surface_cache.h
+@@ -81,6 +81,8 @@ struct ColorSurfaceCacheInfo : public SurfaceCacheInfo {
+     uint16_t original_height;
+     uint32_t stride_bytes;
+     uint64_t last_frame_rendered;
++    uint32_t instance_id = 0;
++    uint32_t created_frame = 0;
+ 
+     SceGxmColorBaseFormat format;
+     vk::ComponentMapping swizzle;
+@@ -239,6 +241,20 @@ public:
+     // if this function fails, the vector will be empty
+     std::vector<uint32_t> dump_frame(Ptr<const void> address, uint32_t width, uint32_t height, uint32_t pitch);
+ 
++    struct ColorSurfaceInfoSummary {
++        Address address = 0;
++        uint32_t width = 0;
++        uint32_t height = 0;
++        SceGxmColorBaseFormat gxm_format = SCE_GXM_COLOR_BASE_FORMAT_U8U8U8U8;
++        vk::Format vk_format = vk::Format::eUndefined;
++        uint32_t bpp = 4;
++        uint32_t instance_id = 0;
++        uint32_t created_frame = 0;
++    };
++
++    std::vector<ColorSurfaceInfoSummary> get_color_surfaces_info() const;
++    std::optional<ColorSurfaceInfoSummary> get_color_surface_info(Address address) const;
++
+     void set_render_target(VKRenderTarget *new_target) {
+         target = new_target;
+     }
+diff --git a/vita3k/renderer/src/batch.cpp b/vita3k/renderer/src/batch.cpp
+index 87e5a8e1..6029f4c1 100644
+--- a/vita3k/renderer/src/batch.cpp
++++ b/vita3k/renderer/src/batch.cpp
+@@ -21,10 +21,26 @@
+ #include <renderer/state.h>
+ #include <renderer/types.h>
+ 
++#include <renderer/vulkan/state.h>
+ #include <renderer/vulkan/types.h>
++#include <vkutil/vkutil.h>
++
++#include "port_trace.h"
+ 
+ #include <config/state.h>
+ #include <display/state.h>
++#include <gxm/functions.h>
++#include <mem/functions.h>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <algorithm>
++#include <chrono>
++#include <array>
++#include <map>
++#include <set>
++#include <utility>
++#include <vector>
+ #include <functional>
+ #include <overlay/display_manager.h>
+ #include <overlay/shader_precompile_progress.h>
+@@ -75,6 +91,780 @@ static renderer::SyncWaitResult wait_cmd(MemState &mem, CommandList &command_lis
+     return renderer::wishlist(sync, timestamp, 500);
+ }
+ 
++
++/* --- renderer-port recorder (src/renderer, PLAN step 7 serial step 2) ------------------------
++ *
++ * Records one frame for the renderer replay tool: the commands this loop is about to execute, and
++ * the guest pages they reference (plus one level of pointer chasing, so the structures a command
++ * points at come along). Enabled only when W2048_CAPTURE=<path> is set, and only for the first
++ * frames, so a normal run is untouched. The format is the one src/renderer/include/port/
++ * capture.h defines; the port's own comment is the authoritative description.
++ */
++namespace port_capture {
++
++static bool initialised = false;
++static bool recording = false;
++/* Whether W2048_CAPTURE named a file at all: the reference dump's sampling depends on it. */
++static bool capture_configured = false;
++static bool frame_complete = false;
++static std::uint32_t frame_index = 0;
++/* How many frames to record (`W2048_CAPTURE_FRAMES`). The commands of frames 0..N-1 become one
++ * stream: a later frame references the resources the first frames created, so a capture has to
++ * carry them all for the replay tool to be able to run any single frame of it. */
++static std::uint32_t frames_to_capture = 1;
++/* A wall-clock deadline for the capture (`W2048_CAPTURE_SECONDS`): a run that stalls - the game
++ * waiting for input, or the intro video's decoder dying - stops producing frames, and a capture that
++ * is only flushed at a frame count would never be written. With a deadline the frames rendered up to
++ * it are written instead. */
++static bool has_deadline = false;
++static std::chrono::steady_clock::time_point capture_deadline;
++
++/* The first frame to capture (`W2048_CAPTURE_START`, 1-based). What is worth capturing is minutes
++ * into a run - the menu, the first real 3D scene - and the first frames are the intro video, so a
++ * capture has to be able to start late. Frames are counted whether or not the recorder is recording. */
++static std::uint32_t first_frame_to_capture = 1;
++/* Every frame boundary the recorder has seen (1-based), recorded or not. */
++static std::uint32_t frames_seen = 0;
++/* Reference images (`W2048_REF_PPM=<prefix>`): at frame boundaries - every `W2048_REF_EVERY` of them
++ * and always the last recorded one - the images the frame rendered into are read back, summarised,
++ * and written as PPM when they have content. That is the emulator's own output for a frame, which is
++ * what a replay of that frame has to be compared against; it runs without W2048_CAPTURE too, which is
++ * how the frame worth capturing is found in the first place. */
++static const char *reference_prefix = nullptr;
++static std::uint32_t reference_every = 1;
++/* The images the current frame renders into, each with the guest colour surface it belongs to. The
++ * pair is what makes a comparison with a replay meaningful: the surface cache hands out an image
++ * *instance* per frame, so an image pointer says nothing across runs, while the surface address is
++ * the same in both.
++ *
++ * Collected at the *draws*, not at the `SetContext` commands: the draw is what makes
++ * `current_color_base_image` the image the scene actually renders into. */
++struct RenderedSurface {
++    std::uint32_t address = 0;
++    const vkutil::Image *image = nullptr;
++};
++static std::vector<RenderedSurface> frame_images;
++/* The vertex stream addresses as the frame sets them (state commands carry no length). */
++static std::array<std::uint32_t, 16> active_streams{};
++static std::vector<renderer::Command> captured_commands;
++static std::vector<std::uint8_t> captured_kinds;
++static std::vector<std::vector<std::uint8_t>> captured_aux;
++/* A captured page keeps its **bytes**, not its address. Reading guest memory again at flush time
++ * was a fault of its own: `W2048_CAPTURE` on the attract race died inside `fwrite`, reading a page
++ * that was allocated when the command was recorded and gone by the time the capture was written -
++ * reported as "Unhandled access to 0x477e00000", i.e. `mem.memory.get() + 0x77e00000`. A capture is
++ * a snapshot (DECISIONS D20), so the bytes are taken when the page is first looked at; 64 Ki pages
++ * of 4 KiB is 256 MB worst case and a few MB in practice. */
++struct CapturedPage {
++    std::uint32_t address;
++    std::array<std::uint8_t, 4096> bytes;
++};
++static std::vector<CapturedPage> captured_pages;
++static std::set<std::uint32_t> page_set;
++
++/* The objects the frame references, numbered by creation order: the replay tool builds its own and
++ * binds later commands to them through the same numbers. */
++static std::map<const void *, std::uint32_t> context_ids;
++static std::map<const void *, std::uint32_t> target_ids;
++static std::unique_ptr<Context> *last_context_slot = nullptr;
++static std::unique_ptr<RenderTarget> *last_target_slot = nullptr;
++
++static std::uint32_t id_of(const std::map<const void *, std::uint32_t> &ids, const void *object) {
++    if (object == nullptr) {
++        return 0xFFFFFFFFu;
++    }
++    const auto found = ids.find(object);
++    return found != ids.end() ? found->second : 0xFFFFFFFFu;
++}
++
++static void append_u32(std::vector<std::uint8_t> &out, std::uint32_t value) {
++    const auto *const bytes = reinterpret_cast<const std::uint8_t *>(&value);
++    out.insert(out.end(), bytes, bytes + sizeof value);
++}
++
++static void append_bytes(std::vector<std::uint8_t> &out, const void *data, std::size_t size) {
++    const auto *const bytes = static_cast<const std::uint8_t *>(data);
++    out.insert(out.end(), bytes, bytes + size);
++}
++
++/* The addresses graphics data lives at: VRAM (0x60000000+) and the user memory above it. The first
++ * version of the recorder only followed 0x80000000-0x84000000, which is where the *structures* live
++ * but not where the vertex data, index buffers and surfaces do - those are in VRAM, so a replay
++ * drew from zeroed memory and produced nothing. */
++static bool in_graphics_space(std::uint32_t value) {
++    return value >= 0x60000000u;
++}
++
++/* Only memory the guest has actually allocated may be read: the page scan below follows values
++ * that merely *look* like guest pointers (a vertex coordinate, a texture word), and reading a page
++ * the guest never allocated faults - inside the emulator's own handler, which reports it as an
++ * unhandled access and kills the run. */
++static bool readable(MemState &mem, std::uint32_t address) {
++    return is_valid_addr(mem, address & 0xFFFFF000u);
++}
++
++static void capture_page(MemState &mem, std::uint32_t address, int depth) {
++    const std::uint32_t page = address & 0xFFFFF000u;
++    if (page_set.contains(page) || captured_pages.size() >= 65536 || !readable(mem, page)) {
++        return;
++    }
++    page_set.insert(page);
++    {
++        CapturedPage captured{};
++        captured.address = page;
++        std::memcpy(captured.bytes.data(), mem.memory.get() + page, captured.bytes.size());
++        captured_pages.push_back(captured);
++    }
++    if (depth > 0) {
++        const std::uint32_t *const words = reinterpret_cast<const std::uint32_t *>(mem.memory.get() + page);
++        for (int i = 0; i < 64; i++) {
++            const std::uint32_t value = words[i];
++            if (in_graphics_space(value) && readable(mem, value)) {
++                capture_page(mem, value, depth - 1);
++            }
++        }
++    }
++}
++
++static void look_at(MemState &mem, const renderer::Command &command) {
++    for (int i = 0; i + 4 <= 32; i += 4) {
++        std::uint32_t value = 0;
++        std::memcpy(&value, command.data + i, sizeof value);
++        if (in_graphics_space(value) && readable(mem, value)) {
++            capture_page(mem, value, 1);
++        }
++    }
++}
++
++/* Captures every page covering [address, address + size). Used for the structures whose size is
++ * known here but which the generic payload scan cannot see: a command payload holds the address of
++ * a guest program, not of the GXP behind it. */
++static void capture_range(MemState &mem, std::uint32_t address, std::uint32_t size, int depth) {
++    /* Everything here reads guest memory, so a range that is not entirely inside the guest region
++     * is dropped rather than followed (a payload can hold a value that is not really a range). */
++    constexpr std::uint64_t REGION_SIZE = 0x100000000ull;
++    if (size == 0 || size > 64u * 1024u * 1024u || static_cast<std::uint64_t>(address) + size > REGION_SIZE) {
++        return;
++    }
++    for (std::uint32_t offset = 0; offset < size; offset += 4096) {
++        capture_page(mem, address + offset, depth);
++    }
++}
++
++static bool enabled(MemState &mem, const renderer::Command &command) {
++    port_trace::capturing_draw_streams = false;
++    if (!initialised) {
++        initialised = true;
++        const char *const path = std::getenv("W2048_CAPTURE");
++        recording = path != nullptr && *path != 0;
++        capture_configured = recording;
++        if (const char *const frames = std::getenv("W2048_CAPTURE_FRAMES")) {
++            const long value = std::strtol(frames, nullptr, 10);
++            if (value > 0) {
++                frames_to_capture = static_cast<std::uint32_t>(value);
++            }
++        }
++        if (const char *const start = std::getenv("W2048_CAPTURE_START")) {
++            const long value = std::strtol(start, nullptr, 10);
++            if (value > 0) {
++                first_frame_to_capture = static_cast<std::uint32_t>(value);
++            }
++        }
++        if (const char *const seconds = std::getenv("W2048_CAPTURE_SECONDS")) {
++            const long value = std::strtol(seconds, nullptr, 10);
++            if (value > 0) {
++                has_deadline = true;
++                capture_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(value);
++            }
++        }
++        if (const char *const prefix = std::getenv("W2048_REF_PPM")) {
++            reference_prefix = *prefix != 0 ? prefix : nullptr;
++        }
++        if (const char *const every = std::getenv("W2048_REF_EVERY")) {
++            const long value = std::strtol(every, nullptr, 10);
++            if (value > 0) {
++                reference_every = static_cast<std::uint32_t>(value);
++            }
++        }
++        if (recording) {
++            LOG_INFO("renderer-port recorder enabled ({}), capturing {} frame(s) from frame {}", path,
++                     frames_to_capture, first_frame_to_capture);
++        }
++        if (reference_prefix != nullptr) {
++            LOG_INFO("renderer-port recorder: reference images to {} every {} frame(s)", reference_prefix,
++                     reference_every);
++        }
++    }
++    /* A frame boundary is counted whether or not the capture has started: W2048_CAPTURE_START counts
++     * from the first frame the recorder saw, and the reference dump runs on its own schedule. */
++    const bool is_frame_boundary = command.opcode == renderer::CommandOpcode::NewFrame;
++    if (is_frame_boundary) {
++        frames_seen++;
++        /* The frame markers and the per-draw digest both need the guest frame in progress, and they
++         * have to agree with the frames the capture header and the replay use: a boundary closes the
++         * frame it just counted, so the frame *in progress* afterwards is `frames_seen + 1`. */
++        port_trace::set_frame(frames_seen + 1);
++        /* A frame marker on the same stream as the draw trace (`W2048_TRACE_DRAW`), so an A/B trace
++         * aligns by frame instead of by line number. The log lines and the trace lines reach the file
++         * through different buffers, so a line-number cut drifts; this cannot. The marker closes the
++         * frame it just counted, so every draw printed after it belongs to the next frame. */
++        if (std::getenv("W2048_TRACE_DRAW") != nullptr) {
++            port_trace::emit("port-trace: frame %u closed\n", frames_seen);
++        }
++    }
++    /* Two kinds of command are recorded even outside the frame window:
++     *
++     *  * the session setup, i.e. everything before the first frame boundary (context, render targets,
++     *    screen filter) - a replay can do nothing without it;
++     *  * every *resource creation* (`CreateContext`, `CreateRenderTarget`, `MemoryMap`,
++     *    `SetScreenFilter`). A capture that starts at frame 9000 still has to contain the creations of
++     *    frames 1..8999, because the commands inside the window refer to those objects *by their
++     *    creation number*: skip a creation and every later reference binds to the wrong object (or to
++     *    nothing) - silently wrong rather than merely missing. Creations are rare (tens over thousands
++     *    of frames), so carrying them costs nothing, and it is what makes a late window replayable in
++     *    seconds instead of requiring a walk through every frame before it.
++     *
++     * Everything else is recorded from the first command of frame `first_frame_to_capture` (while
++     * `frames_seen` still counts the frames already closed). */
++    const bool setup = frames_seen == 0;
++    const bool creation = command.opcode == renderer::CommandOpcode::CreateContext
++        || command.opcode == renderer::CommandOpcode::CreateRenderTarget
++        || command.opcode == renderer::CommandOpcode::MemoryMap
++        || command.opcode == renderer::CommandOpcode::MemoryUnmap
++        || command.opcode == renderer::CommandOpcode::SetScreenFilter;
++    /* Which frame the command belongs to: an ordinary command is part of the frame in progress
++     * (`frames_seen + 1`), while the boundary command *closes* the frame it just counted
++     * (`frames_seen`). Getting this wrong by one shifts the whole window: the capture then starts with
++     * the boundary that ended the frame *before* `W2048_CAPTURE_START`, and every frame a replay
++     * labels as F carries F-1's content. */
++    const std::uint32_t command_frame = is_frame_boundary ? frames_seen : frames_seen + 1;
++    if (!recording || frame_index >= frames_to_capture
++        || (!setup && !creation && command_frame < first_frame_to_capture)) {
++        return false;
++    }
++    captured_commands.push_back(command);
++    captured_kinds.push_back(0);
++    captured_aux.emplace_back();
++    look_at(mem, command);
++
++    if (command.opcode == renderer::CommandOpcode::Draw) {
++        port_trace::current_draw_streams.clear();
++        port_trace::capturing_draw_streams = true;
++    }
++
++    /* Classify the payload: which of its words are host pointers, and what the data behind them is
++     * (the capture format is src/renderer/include/port/capture.h). A pointer is recorded as an
++     * index into the objects created inside this capture; the objects themselves are rebuilt by the
++     * replay tool. */
++    std::uint8_t &kind = captured_kinds.back();
++    std::vector<std::uint8_t> &aux = captured_aux.back();
++    auto *const data = const_cast<std::uint8_t *>(command.data);
++    switch (command.opcode) {
++    case renderer::CommandOpcode::CreateContext: {
++        kind = 1;
++        last_context_slot = *reinterpret_cast<std::unique_ptr<Context> **>(data);
++        break;
++    }
++    case renderer::CommandOpcode::CreateRenderTarget: {
++        kind = 2;
++        last_target_slot = *reinterpret_cast<std::unique_ptr<RenderTarget> **>(data);
++        /* The params live in guest memory the game reuses as soon as the call returns (a stack
++         * temporary), so their bytes are copied now, not when the capture is written. */
++        const auto *const params = *reinterpret_cast<const SceGxmRenderTargetParams *const *>(data + 8);
++        append_u32(aux, static_cast<std::uint32_t>(sizeof(SceGxmRenderTargetParams)));
++        static const SceGxmRenderTargetParams empty_params{};
++        append_bytes(aux, params != nullptr ? static_cast<const void *>(params) : static_cast<const void *>(&empty_params),
++            sizeof(SceGxmRenderTargetParams));
++        break;
++    }
++    case renderer::CommandOpcode::SetState: {
++        /* The vertex stream state carries where a stream's *data* is: without its pages a replay has
++         * descriptors but no vertices. */
++        {
++            std::uint16_t stream_state = 0;
++            std::memcpy(&stream_state, command.data, sizeof stream_state);
++            if (stream_state == static_cast<std::uint16_t>(renderer::GXMState::VertexStream)) {
++                std::size_t stream_index = 0;
++                std::memcpy(&stream_index, command.data + 6, sizeof stream_index);
++                if (stream_index < active_streams.size()) {
++                    std::memcpy(&active_streams[stream_index], command.data + 2, sizeof(std::uint32_t));
++                }
++                /* payload: [GXMState u16][Ptr<const uint8_t> stream_data][size_t index][size_t
++                 * length] - the handler pops in that order (state_set.cpp). */
++                std::uint32_t stream_address = 0;
++                std::size_t stream_length = 0;
++                std::memcpy(&stream_address, command.data + 2, sizeof stream_address);
++                std::memcpy(&stream_length, command.data + 14, sizeof stream_length);
++                if (stream_address != 0 && stream_length != 0 && stream_length <= 64u * 1024u * 1024u) {
++                    LOG_DEBUG("renderer-port recorder: vertex stream 0x{:08x} + {} bytes",
++                              stream_address, stream_length);
++                    capture_range(mem, stream_address, static_cast<std::uint32_t>(stream_length), 1);
++                }
++            }
++        }
++        /* A texture state carries the whole SceGxmTexture, whose data address is packed into a
++         * bitfield - the payload scan cannot see it - so the texture's pixels are captured from
++         * here. They are what a draw samples; without them a replayed quad samples nothing (black). */
++        std::uint16_t texture_state = 0;
++        std::memcpy(&texture_state, command.data, sizeof texture_state);
++        if (texture_state == static_cast<std::uint16_t>(renderer::GXMState::Texture)) {
++            SceGxmTexture texture{};
++            std::memcpy(&texture, command.data + 6, sizeof texture);
++            const std::uint32_t texture_address = texture.data_addr << 2;
++            const std::uint32_t texture_size = gxm::get_stride_in_bytes(texture) * gxm::get_height(texture);
++            if (texture_address != 0 && texture_size != 0) {
++                capture_range(mem, texture_address, texture_size, 1);
++            }
++        }
++        /* A uniform buffer state is where a draw's constants live - the matrices and colours the
++         * shaders read - and its payload holds that address at an unaligned offset (+2), which the
++         * aligned word scan below cannot see. Without it a replay uploads zeros, the vertex shader
++         * puts every vertex at the same place and *nothing rasterises*, in every draw of every
++         * frame. The block the renderer uploads is `size` bytes from the address
++         * (`renderer::set_uniform_buffer`), which is what is captured here. */
++        std::uint16_t uniform_state = 0;
++        std::memcpy(&uniform_state, command.data, sizeof uniform_state);
++        if (uniform_state == static_cast<std::uint16_t>(renderer::GXMState::UniformBuffer)) {
++            /* payload: [GXMState u16][Ptr<const void> buffer][bool is_vertex][int block][u32 size] */
++            std::uint32_t uniform_address = 0;
++            std::uint32_t uniform_size = 0;
++            std::memcpy(&uniform_address, command.data + 2, sizeof uniform_address);
++            std::memcpy(&uniform_size, command.data + 11, sizeof uniform_size);
++            if (uniform_address != 0 && uniform_size != 0) {
++                LOG_DEBUG("renderer-port recorder: uniform buffer 0x{:08x} + {} bytes", uniform_address,
++                          uniform_size);
++                capture_range(mem, uniform_address, uniform_size, 1);
++            }
++        }
++        /* Only the program state needs this: the payload holds a *guest address* of a
++         * SceGxmFragmentProgram/SceGxmVertexProgram, and the GXP the translator needs hangs off that
++         * struct, not off the payload. Both are captured here so a replay can build the renderer-side
++         * program object itself. (The Ptr sits at an unaligned offset in the payload, which is why
++         * the generic word scan below cannot find it.) */
++        std::uint16_t state = 0;
++        std::uint32_t program_address = 0;
++        std::memcpy(&state, command.data, sizeof state);
++        std::memcpy(&program_address, command.data + sizeof state, sizeof program_address);
++        if (state != static_cast<std::uint16_t>(renderer::GXMState::Program) || program_address == 0) {
++            break;
++        }
++        const bool is_fragment = command.data[sizeof state + sizeof program_address] != 0;
++        if (is_fragment) {
++            /* The pipeline's blend state exists nowhere in guest memory: the renderer builds it from
++             * the patcher's SceGxmBlendInfo and keeps it only inside the program object it created -
++             * which is here, in guest memory, as a host pointer. So it is read off that object and
++             * carried verbatim. What has to survive the round trip is the *absence* of blend info as
++             * much as its values: `blend == nullptr` leaves the renderer's default (blend disabled,
++             * all four colour channels written), while a zeroed SceGxmBlendInfo means colorMask 0 -
++             * no channel written at all - and a replay that conflates the two draws nothing, in every
++             * frame, with no error anywhere. */
++            const auto *const program = Ptr<const SceGxmFragmentProgram>(program_address).get(mem);
++            const auto *const pipeline = program != nullptr
++                ? reinterpret_cast<const renderer::vulkan::VKFragmentProgram *>(program->renderer_data.get())
++                : nullptr;
++            if (pipeline == nullptr) {
++                break;
++            }
++            kind = 7;
++            append_u32(aux, 1);
++            append_bytes(aux, &pipeline->blending, sizeof(pipeline->blending));
++        }
++        if (is_fragment) {
++            const auto *const program = Ptr<const SceGxmFragmentProgram>(program_address).get(mem);
++            capture_range(mem, program_address, sizeof(SceGxmFragmentProgram), 2);
++            const SceGxmProgram *const gxp = program->program.get(mem);
++            if (gxp != nullptr) {
++                capture_range(mem, program->program.address(), gxp->size, 1);
++            }
++        } else {
++            const auto *const program = Ptr<const SceGxmVertexProgram>(program_address).get(mem);
++            capture_range(mem, program_address, sizeof(SceGxmVertexProgram), 2);
++            const SceGxmProgram *const gxp = program->program.get(mem);
++            if (gxp != nullptr) {
++                capture_range(mem, program->program.address(), gxp->size, 1);
++            }
++            /* The vertex attributes and streams are std::vectors inside the guest allocation: host
++             * objects, so a capture has to carry their contents for a replay to rebuild them. */
++            kind = 6;
++            append_u32(aux, static_cast<std::uint32_t>(program->attributes.size()));
++            append_u32(aux, static_cast<std::uint32_t>(program->streams.size()));
++            append_u32(aux, static_cast<std::uint32_t>(sizeof(SceGxmVertexAttribute)));
++            append_u32(aux, static_cast<std::uint32_t>(sizeof(SceGxmVertexStream)));
++            append_bytes(aux, &program->key_hash, sizeof program->key_hash);
++            append_bytes(aux, program->attributes.data(),
++                program->attributes.size() * sizeof(SceGxmVertexAttribute));
++            append_bytes(aux, program->streams.data(), program->streams.size() * sizeof(SceGxmVertexStream));
++        }
++        break;
++    }
++    case renderer::CommandOpcode::Draw: {
++        /* The stream state commands carry the stream *addresses* but a length of 0 (the game only
++         * knows how many vertices a draw needs when it draws), and the index buffer is named here, so
++         * this is where the data behind them is captured. */
++        std::uint32_t indices = 0;
++        std::uint32_t count = 0;
++        std::memcpy(&indices, command.data + 8, sizeof indices);
++        std::memcpy(&count, command.data + 12, sizeof count);
++        if (indices != 0 && count != 0) {
++            capture_range(mem, indices, count * 4, 1);
++        }
++        for (const std::uint32_t stream : active_streams) {
++            if (stream != 0 && count != 0) {
++                /* 64 bytes per vertex is a generous bound on a GXM vertex; the page budget and the
++                 * allocator check keep this honest. */
++                capture_range(mem, stream, count * 64, 1);
++            }
++        }
++        break;
++    }
++    case renderer::CommandOpcode::SetContext: {
++        kind = 3;
++        const auto *const target = *reinterpret_cast<RenderTarget *const *>(data);
++        const auto *const color = *reinterpret_cast<const SceGxmColorSurface *const *>(data + 8);
++        const auto *const depth = *reinterpret_cast<const SceGxmDepthStencilSurface *const *>(data + 16);
++        std::uint32_t flags = 0;
++        if (color != nullptr) {
++            flags |= 1;
++        }
++        if (depth != nullptr) {
++            flags |= 2;
++        }
++        append_u32(aux, id_of(target_ids, target));
++        append_u32(aux, flags);
++        append_u32(aux, static_cast<std::uint32_t>(sizeof(SceGxmColorSurface)));
++        append_u32(aux, static_cast<std::uint32_t>(sizeof(SceGxmDepthStencilSurface)));
++        /* The colour surface is where this scene renders and what the display path reads back, so
++         * its memory comes along: it is what a display frame would point at. */
++        if (color != nullptr && color->data.address() != 0) {
++            capture_range(mem, color->data.address(),
++                static_cast<std::uint32_t>(color->strideInPixels * color->height * 4), 1);
++            /* the depth/stencil surface of the same scene: the render pass loads it, so a replay
++             * needs its contents as well as its description */
++            if (depth != nullptr && depth->depth_data.address() != 0) {
++                capture_range(mem, depth->depth_data.address(),
++                    static_cast<std::uint32_t>(depth->get_stride() * color->height), 1);
++            }
++        }
++        /* Both are always written, so the offsets stay fixed; the flags say whether the pointer
++         * was there at all. */
++        static const std::array<std::uint8_t, sizeof(SceGxmColorSurface) + sizeof(SceGxmDepthStencilSurface)> zeros{};
++        append_bytes(aux, color != nullptr ? static_cast<const void *>(color) : static_cast<const void *>(zeros.data()),
++            sizeof(SceGxmColorSurface));
++        append_bytes(aux,
++            depth != nullptr ? static_cast<const void *>(depth) : static_cast<const void *>(zeros.data() + sizeof(SceGxmColorSurface)),
++            sizeof(SceGxmDepthStencilSurface));
++        break;
++    }
++    case renderer::CommandOpcode::SetScreenFilter: {
++        kind = 4;
++        const auto *const filter = *reinterpret_cast<const std::string *const *>(data);
++        const std::string text = filter != nullptr ? *filter : std::string();
++        append_u32(aux, static_cast<std::uint32_t>(text.size()));
++        append_bytes(aux, text.data(), text.size());
++        break;
++    }
++    case renderer::CommandOpcode::NewFrame: {
++        kind = 5;
++        const auto *const info = *reinterpret_cast<const DisplayFrameInfo *const *>(data);
++        const auto *const context = *reinterpret_cast<Context *const *>(data + 16);
++        append_u32(aux, id_of(context_ids, context));
++        append_u32(aux, info != nullptr ? static_cast<std::uint32_t>(sizeof(DisplayFrameInfo)) : 0u);
++        if (info != nullptr) {
++            append_bytes(aux, info, sizeof(DisplayFrameInfo));
++        }
++        break;
++    }
++    default:
++        break;
++    }
++
++    /* NewFrame is what sceGxmDisplayQueueAddEntry pushes at the end of a frame, so it is the frame
++     * boundary; the last one ends the capture. */
++    if (command.opcode == renderer::CommandOpcode::NewFrame) {
++        frame_index++;
++        if (frame_index >= frames_to_capture) {
++            frame_complete = true;
++        }
++    }
++    return true;
++}
++
++/* Called once the command has executed, so the objects the create commands just built can be
++ * numbered (their slot is only filled in by the handler). */
++/* Reads one of the renderer's images back and writes it as a PPM, reporting what it looks like.
++ *
++ * This is the same measurement the replay tool makes of the port's images, run inside the emulator at
++ * a frame boundary: it is the emulator's own output for a frame, i.e. what a replay of that frame has
++ * to be compared against. `-C` is not usable for this - it needs the OpenGL backend, because the
++ * Vulkan `SyncSurfaceData` handler returns before the code that would write its PNG. */
++struct ImageMeasurement {
++    bool ok = false;
++    /* Share of pixels with any colour channel above the black threshold below. */
++    double non_black = 0.0;
++    std::string summary;
++};
++
++static ImageMeasurement measure_image(renderer::vulkan::VKState &state, const vkutil::Image *image,
++                                      const std::string &path) {
++    ImageMeasurement measurement;
++    if (image == nullptr || image->image == nullptr) {
++        measurement.summary = "no image";
++        return measurement;
++    }
++    const std::uint32_t width = image->width;
++    const std::uint32_t height = image->height;
++    const std::size_t bytes = static_cast<std::size_t>(width) * height * 4;
++
++    vkutil::Buffer staging(bytes);
++    staging.init_buffer(vk::BufferUsageFlagBits::eTransferDst, vkutil::vma_mapped_alloc);
++    const vk::CommandBuffer cmd = vkutil::create_single_time_command(state.device, state.general_command_pool);
++    const vk::ImageLayout layout = vkutil::get_underlying_layout(image->layout);
++    const vk::BufferImageCopy region{
++        .bufferOffset = 0,
++        .bufferRowLength = 0,
++        .bufferImageHeight = 0,
++        .imageSubresource = { vk::ImageAspectFlagBits::eColor, 0, 0, 1 },
++        .imageOffset = { 0, 0, 0 },
++        .imageExtent = { width, height, 1 },
++    };
++    cmd.copyImageToBuffer(image->image, layout, staging.buffer, region);
++    vkutil::end_single_time_command(state.device, state.general_queue, state.general_command_pool, cmd);
++    state.device.waitIdle();
++    state.allocator.invalidateAllocation(staging.allocation, 0, VK_WHOLE_SIZE);
++    if (staging.mapped_data == nullptr) {
++        measurement.summary = "the staging buffer is not mapped";
++        return measurement;
++    }
++
++    const auto *const pixels = static_cast<const std::uint8_t *>(staging.mapped_data);
++    std::size_t non_black = 0;
++    std::uint64_t sum[3] = { 0, 0, 0 };
++    std::uint8_t high[3] = { 0, 0, 0 };
++    for (std::size_t i = 0; i < static_cast<std::size_t>(width) * height; i++) {
++        const std::uint8_t *const pixel = pixels + i * 4;
++        bool lit = false;
++        for (int channel = 0; channel < 3; channel++) {
++            sum[channel] += pixel[channel];
++            high[channel] = std::max(high[channel], pixel[channel]);
++            lit = lit || pixel[channel] > 8;
++        }
++        non_black += lit ? 1 : 0;
++    }
++    const double total = static_cast<double>(width) * height;
++    char summary[512];
++    std::snprintf(summary, sizeof summary, "%ux%u %s, %.2f%% of pixels non-black, mean RGB "
++                                           "%.1f/%.1f/%.1f, max %u/%u/%u",
++                  width, height, vk::to_string(image->format).c_str(),
++                  100.0 * static_cast<double>(non_black) / total, sum[0] / total, sum[1] / total,
++                  sum[2] / total, high[0], high[1], high[2]);
++    measurement.ok = true;
++    measurement.non_black = 100.0 * static_cast<double>(non_black) / total;
++    measurement.summary = summary;
++
++    if (!path.empty()) {
++        std::FILE *file = std::fopen(path.c_str(), "wb");
++        if (file == nullptr) {
++            measurement.summary += " (cannot write " + path + ")";
++            return measurement;
++        }
++        std::fprintf(file, "P6\n%u %u\n255\n", width, height);
++        for (std::size_t i = 0; i < static_cast<std::size_t>(width) * height; i++) {
++            const std::uint8_t *const pixel = pixels + i * 4;
++            /**/ if (image->format == vk::Format::eR8G8B8A8Unorm) {
++                std::fwrite(pixel, 1, 3, file);
++            } else {
++                const std::uint8_t rgb[3] = { pixel[2], pixel[1], pixel[0] };
++                std::fwrite(rgb, 1, 3, file);
++            }
++        }
++        std::fclose(file);
++    }
++    return measurement;
++}
++
++/* Notes the surface a draw rendered into. Called after the command ran, so the render pass it
++ * started is the one that set `current_color_base_image`. */
++static void note_draw(renderer::Context *context) {
++    if (reference_prefix == nullptr || context == nullptr) {
++        return;
++    }
++    auto *const vk = dynamic_cast<renderer::vulkan::VKContext *>(context);
++    if (vk == nullptr || vk->current_color_base_image == nullptr) {
++        return;
++    }
++    const std::uint32_t surface = vk->record.color_surface.data.address();
++    const bool known = std::any_of(frame_images.begin(), frame_images.end(),
++                                   [surface](const RenderedSurface &entry) {
++                                       return entry.address == surface;
++                                   });
++    if (!known) {
++        frame_images.push_back(RenderedSurface{ surface, vk->current_color_base_image });
++    }
++}
++
++static void dump_frame_images(renderer::Context *context, std::uint32_t frame, bool force) {
++    /* The list belongs to the frame that just ended, whether or not anything is read back from it. A
++     * list left standing would make the *next* dump report the union of every frame since the last
++     * one - measured at each surface's current state, which is a different frame's picture. That is
++     * how a first version of this reported three display surfaces for a frame that drew into one. */
++    const bool in_window = frame >= first_frame_to_capture;
++    /* While a capture is armed the reference covers exactly its frames, so it stops when the capture
++     * is flushed; without a capture (W2048_REF_PPM alone) it keeps sampling, which is how the frame
++     * worth capturing is found in the first place. */
++    const bool wanted = reference_prefix != nullptr && (recording || !capture_configured)
++        && (force || (in_window && frame % reference_every == 0));
++    if (!wanted) {
++        frame_images.clear();
++        return;
++    }
++    if (context == nullptr) {
++        frame_images.clear();
++        static bool warned = false;
++        if (!warned) {
++            warned = true;
++            LOG_WARN("renderer-port recorder: a command list has no context, so no reference image "
++                     "can be read back");
++        }
++        return;
++    }
++    auto *const vk = dynamic_cast<renderer::vulkan::VKContext *>(context);
++    if (vk == nullptr) {
++        static bool warned = false;
++        if (!warned) {
++            warned = true;
++            LOG_WARN("renderer-port recorder: the context is not a Vulkan context, so no reference "
++                     "image can be read back");
++        }
++        frame_images.clear();
++        return;
++    }
++    for (const RenderedSurface &rendered : frame_images) {
++        /* The file name carries the frame and the surface, so the same frame and surface of a replay
++         * land in a name that can be compared file by file. */
++        char address[16];
++        std::snprintf(address, sizeof address, "%08x", rendered.address);
++        const std::string base = std::string(reference_prefix) + ".frame" + std::to_string(frame)
++            + ".surf" + address;
++        const ImageMeasurement measured = measure_image(vk->state, rendered.image, "");
++        if (!measured.ok) {
++            LOG_WARN("renderer-port recorder: frame {} surface 0x{}: {}", frame, address,
++                     measured.summary);
++            continue;
++        }
++        LOG_INFO("renderer-port recorder: frame {} surface 0x{}: {}", frame, address, measured.summary);
++        /* Only images with something in them are written: most frames of most captures are empty
++         * targets, and a PPM each would be gigabytes. (The test is on the measurement, not on its
++         * text: matching "0.00%" inside "100.00%" once silently skipped every tenth-percent frame.) */
++        if (measured.non_black > 0.0) {
++            measure_image(vk->state, rendered.image, base + ".ppm");
++        }
++    }
++    frame_images.clear();
++}
++
++static void after_command(MemState &mem, const renderer::Command &command, renderer::Context *context) {
++    if (reference_prefix != nullptr) {
++        if (command.opcode == renderer::CommandOpcode::Draw) {
++            note_draw(context);
++        } else if (command.opcode == renderer::CommandOpcode::NewFrame) {
++            /* The frame this boundary closes is `frames_seen`; it is the last of the capture exactly
++             * when the recorder is about to flush, and that is the frame a replay of the capture ends
++             * at, so it is always written. */
++            dump_frame_images(context, frames_seen, frame_complete);
++        }
++    }
++    if (!recording) {
++        return;
++    }
++    if (command.opcode == renderer::CommandOpcode::Draw) {
++        if (port_trace::capturing_draw_streams && !captured_kinds.empty() && !captured_aux.empty()
++            && !port_trace::current_draw_streams.empty()) {
++            captured_kinds.back() = 8;
++            std::vector<std::uint8_t> &aux = captured_aux.back();
++            aux.clear();
++            append_u32(aux, static_cast<std::uint32_t>(port_trace::current_draw_streams.size()));
++            for (const auto &stream : port_trace::current_draw_streams) {
++                append_u32(aux, stream.address);
++                append_u32(aux, stream.size);
++                append_bytes(aux, stream.bytes.data(), stream.bytes.size());
++            }
++        }
++        port_trace::current_draw_streams.clear();
++        port_trace::capturing_draw_streams = false;
++    }
++    if (command.opcode == renderer::CommandOpcode::CreateContext && last_context_slot != nullptr) {
++        context_ids.emplace(last_context_slot->get(), static_cast<std::uint32_t>(context_ids.size()));
++        last_context_slot = nullptr;
++    } else if (command.opcode == renderer::CommandOpcode::CreateRenderTarget && last_target_slot != nullptr) {
++        target_ids.emplace(last_target_slot->get(), static_cast<std::uint32_t>(target_ids.size()));
++        last_target_slot = nullptr;
++    }
++}
++
++static void finish(MemState &mem) {
++    const char *const path = std::getenv("W2048_CAPTURE");
++    if (!recording || path == nullptr) {
++        return;
++    }
++    std::FILE *out = std::fopen(path, "wb");
++    if (out == nullptr) {
++        LOG_ERROR("renderer-port recorder: cannot write {}", path);
++        return;
++    }
++    const char magic[4] = { 'W', '2', '0', '4' };
++    const std::uint32_t version = 3;
++    const std::uint32_t block_count = static_cast<std::uint32_t>(captured_pages.size());
++    const std::uint32_t command_count = static_cast<std::uint32_t>(captured_commands.size());
++    std::fwrite(magic, 1, 4, out);
++    std::fwrite(&version, 4, 1, out);
++    /* the capture's `frame` field is the guest frame the stream starts at, which is what lets a
++     * replay label its frames the way the emulator does (see capture.h) */
++    std::fwrite(&first_frame_to_capture, 4, 1, out);
++    std::fwrite(&block_count, 4, 1, out);
++    std::fwrite(&command_count, 4, 1, out);
++    for (const CapturedPage &captured : captured_pages) {
++        const std::uint32_t size = static_cast<std::uint32_t>(captured.bytes.size());
++        std::fwrite(&captured.address, 4, 1, out);
++        std::fwrite(&size, 4, 1, out);
++        std::fwrite(captured.bytes.data(), 1, size, out);
++    }
++    for (std::size_t i = 0; i < captured_commands.size(); i++) {
++        const renderer::Command &command = captured_commands[i];
++        const std::uint8_t reserved = 0;
++        const std::uint32_t aux_size = static_cast<std::uint32_t>(captured_aux[i].size());
++        std::fwrite(&command.opcode, 1, 1, out);
++        std::fwrite(&command.flags, 1, 1, out);
++        std::fwrite(&captured_kinds[i], 1, 1, out);
++        std::fwrite(&reserved, 1, 1, out);
++        std::fwrite(command.data, 1, 32, out);
++        std::fwrite(&aux_size, 4, 1, out);
++        std::fwrite(captured_aux[i].data(), 1, aux_size, out);
++    }
++    std::fclose(out);
++    LOG_INFO("renderer-port recorder: wrote {} ({} pages, {} commands, {} typed, frames {}-{})", path,
++             block_count, command_count,
++             std::count_if(captured_kinds.begin(), captured_kinds.end(), [](std::uint8_t kind) { return kind != 0; }),
++             first_frame_to_capture, first_frame_to_capture + frame_index - 1);
++    recording = false;
++}
++
++/* Flush once the captured frame is complete; `process_batch` calls this after draining. */
++static void maybe_finish(MemState &mem) {
++    if (!recording) {
++        return;
++    }
++    if (!frame_complete && has_deadline && std::chrono::steady_clock::now() >= capture_deadline) {
++        LOG_INFO("renderer-port recorder: the capture deadline passed, flushing at frame {}", frames_seen);
++        frame_complete = true;
++    }
++    if (frame_complete) {
++        finish(mem);
++    }
++}
++
++} // namespace port_capture
++/* --- end recorder ---------------------------------------------------------------------------- */
++
+ static void process_batch(renderer::State &state, const FeatureState &features, MemState &mem, Config &config, CommandList &command_list) {
+     using CommandHandlerFunc = decltype(cmd_handle_set_context);
+ 
+@@ -112,14 +902,28 @@ static void process_batch(renderer::State &state, const FeatureState &features,
+             break;
+         }
+ 
++        port_capture::enabled(mem, *cmd);
++
+         auto handler = handlers.find(cmd->opcode);
+         if (handler == handlers.end()) {
+             LOG_ERROR("Unimplemented command opcode {}", static_cast<int>(cmd->opcode));
+         } else {
++            if ([] { static const bool on = getenv("W2048_TRACE_EXEC") != nullptr; return on; }()) {
++                std::fprintf(stderr, "exec: op %d\n", static_cast<int>(cmd->opcode));
++                std::fflush(stderr);
++            }
+             CommandHelper helper(cmd);
+             handler->second(state, mem, config, helper, features, command_list.context);
++            if ([] { static const bool on = getenv("W2048_TRACE_EXEC") != nullptr; return on; }()) {
++                std::fprintf(stderr, "exec: op %d done\n", static_cast<int>(cmd->opcode));
++                std::fflush(stderr);
++            }
+         }
+ 
++        /* `state.context`, not `command_list.context`: a list can arrive without one (the loop above
++         * falls back to the renderer's own current context the same way). */
++        port_capture::after_command(mem, *cmd, state.context);
++
+         Command *last_cmd = cmd;
+         cmd = cmd->next;
+ 
+@@ -129,6 +933,8 @@ static void process_batch(renderer::State &state, const FeatureState &features,
+             generic_command_free(last_cmd);
+         }
+     } while (true);
++
++    port_capture::maybe_finish(mem);
+ }
+ 
+ void process_batches(renderer::State &state, const FeatureState &features, MemState &mem, Config &config, int64_t max_wait_ms) {
+diff --git a/vita3k/renderer/src/gl/compile_program.cpp b/vita3k/renderer/src/gl/compile_program.cpp
+index 46309280..c356f087 100644
+--- a/vita3k/renderer/src/gl/compile_program.cpp
++++ b/vita3k/renderer/src/gl/compile_program.cpp
+@@ -215,7 +215,13 @@ void pre_compile_program(GLState &renderer, const ShadersHash &hash) {
+ 
+ static SharedGLObject get_or_compile_shader(const SceGxmProgram *program, const FeatureState &features, const Sha256Hash &hash,
+     ShaderCache &cache, const GLenum type, const shader::Hints &hints, bool shader_cache, bool spirv, bool maskupdate, const fs::path &shader_cache_path, const fs::path &shader_log_path, const std::string &shader_version, uint32_t &shaders_count_compiled) {
+-    const auto cached = cache.find(hash);
++    const shader::Target target = (features.spirv_shader && spirv) ? shader::Target::SpirVOpenGL : shader::Target::GLSLOpenGL;
++    const Sha256Hash inputs_hash = renderer::get_shader_inputs_hash(target, *program, features, hints, maskupdate);
++    Sha256Hash lookup_key = hash;
++    for (size_t i = 0; i < 32; ++i) {
++        lookup_key[i] ^= inputs_hash[i];
++    }
++    const auto cached = cache.find(lookup_key);
+     if (cached == cache.end()) {
+         SharedGLObject obj = nullptr;
+ 
+@@ -226,7 +232,7 @@ static SharedGLObject get_or_compile_shader(const SceGxmProgram *program, const
+             obj = compile_glsl(type, load_glsl_shader(*program, features, hints, maskupdate, shader_cache_path, shader_log_path, shader_version, shader_cache));
+         }
+ 
+-        cache.emplace(hash, obj);
++        cache.emplace(lookup_key, obj);
+ 
+         shaders_count_compiled++;
+ 
+diff --git a/vita3k/renderer/src/port_trace.h b/vita3k/renderer/src/port_trace.h
+new file mode 100644
+index 00000000..95327fa9
+--- /dev/null
++++ b/vita3k/renderer/src/port_trace.h
+@@ -0,0 +1,438 @@
++// Vita3K emulator project
++// Copyright (C) 2026 Vita3K team
++//
++// This program is free software; you can redistribute it and/or modify
++// it under the terms of the GNU General Public License as published by
++// the Free Software Foundation; either version 2 of the License, or
++// (at your option) any later version.
++//
++// This program is distributed in the hope that it will be useful,
++// but WITHOUT ANY WARRANTY; without even the implied warranty of
++// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++// GNU General Public License for more details.
++//
++// You should have received a copy of the GNU General Public License along
++// with this program; if not, write to the Free Software Foundation, Inc.,
++// 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
++
++/* The renderer-port A/B trace and digest (see src/renderer/vita3k-recorder.patch).
++ *
++ * Two instruments, both inert unless an environment variable asks for them, both printing on stdout:
++ *
++ *   W2048_TRACE_DRAW   what each draw was asked for, what it binds, and the points where it returns
++ *                      without drawing anything, plus a `port-trace: frame N closed` marker at every
++ *                      frame boundary so the emulator's trace and a replay's align *by frame*. The
++ *                      log lines and the trace lines reach a redirected file through different
++ *                      buffers, so an A/B cut by file line number drifts (that artefact is why "the
++ *                      two sides' draw sets diverge" was believed for a while).
++ *
++ *   W2048_DIGEST       (W2048_DIGEST_OUT=<file> sends both to a file of their own)
++ *                      one canonical line per draw of the *inputs* the draw reads - programs, state,
++ *                      render target, and a content digest of every vertex stream, index buffer,
++ *                      uniform block and texture - so two runs can be compared for the bytes behind
++ *                      identical draws. A capture cannot answer that on its own: its pages are a
++ *                      snapshot taken at flush time, while the guest runs ahead of the renderer.
++ *                      Range: `1` (every frame), `20` (frames 1..20), `5-9` (frames 5..9). Hashing
++ *                      textures costs megabytes per texture, so bound the range on long runs.
++ *
++ * The frame counter is kept up to date by whoever counts frames: the recorder's batch loop in the
++ * emulator (batch.cpp) and the replay tool's command loop in the port (src/renderer). */
++#pragma once
++
++#include <mem/functions.h>
++#include <mem/state.h>
++#include <util/hash.h>
++
++#include <atomic>
++#include <cmath>
++#include <cstdarg>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <map>
++#include <mutex>
++#include <set>
++#include <string>
++#include <vector>
++
++namespace port_trace {
++
++/* The guest frame in progress (1-based, the numbering the capture header and the frame markers use). */
++inline std::uint32_t current_frame = 1;
++
++inline void set_frame(const std::uint32_t frame) {
++    current_frame = frame;
++}
++
++inline bool draw_enabled() {
++    static const bool value = std::getenv("W2048_TRACE_DRAW") != nullptr;
++    return value;
++}
++
++struct DigestRange {
++    bool enabled = false;
++    std::uint32_t first = 1;
++    std::uint32_t last = 0xFFFFFFFF;
++};
++
++inline const DigestRange &digest_range() {
++    static const DigestRange range = [] {
++        DigestRange value;
++        const char *const text = std::getenv("W2048_DIGEST");
++        if (text == nullptr || *text == 0) {
++            return value;
++        }
++        value.enabled = true;
++        unsigned first = 0;
++        unsigned last = 0;
++        if (std::sscanf(text, "%u-%u", &first, &last) == 2) {
++            if (first != 0) {
++                value.first = first;
++            }
++            if (last != 0) {
++                value.last = last;
++            }
++        } else if (std::sscanf(text, "%u", &first) == 1 && first > 1) {
++            value.last = first;
++        }
++        return value;
++    }();
++    return range;
++}
++
++inline bool digesting() {
++    const DigestRange &range = digest_range();
++    return range.enabled && current_frame >= range.first && current_frame <= range.last;
++}
++
++/* Where the trace and digest lines go: stdout, or the file `W2048_DIGEST_OUT` names. A file is worth
++ * setting on the emulator, where the guest thread's own log lines are written to the same descriptor
++ * and *inside* a digest line (which is how two of them came out spliced mid-field, and how a
++ * frame-by-frame comparison briefly looked like the two sides disagree). One write per line, and a
++ * file to itself, removes both. */
++inline std::FILE *digest_out() {
++    static std::FILE *const out = [] {
++        const char *const path = std::getenv("W2048_DIGEST_OUT");
++        return (path != nullptr && *path != 0) ? std::fopen(path, "w") : nullptr;
++    }();
++    return out;
++}
++
++/* One line, one write. */
++inline void emit(const char *format, ...) {
++    std::FILE *const out = digest_out();
++    va_list args;
++    if (out != nullptr) {
++        va_start(args, format);
++        std::vfprintf(out, format, args);
++        std::fflush(out);
++        va_end(args);
++        return;
++    }
++    va_start(args, format);
++    std::vprintf(format, args);
++    std::fflush(stdout);
++    va_end(args);
++}
++
++/* Image-level instrument (W2048_IMAGE_DIGEST and W2048_IMAGE_DIGEST_OUT). */
++inline const DigestRange &image_digest_range() {
++    static const DigestRange range = [] {
++        DigestRange value;
++        const char *const text = std::getenv("W2048_IMAGE_DIGEST");
++        if (text == nullptr || *text == 0) {
++            return value;
++        }
++        value.enabled = true;
++        unsigned first = 0;
++        unsigned last = 0;
++        if (std::sscanf(text, "%u-%u", &first, &last) == 2) {
++            if (first != 0) {
++                value.first = first;
++            }
++            if (last != 0) {
++                value.last = last;
++            }
++        } else if (std::sscanf(text, "%u", &first) == 1 && first > 1) {
++            value.last = first;
++        }
++        return value;
++    }();
++    return range;
++}
++
++inline bool image_digesting() {
++    const DigestRange &range = image_digest_range();
++    return range.enabled && current_frame >= range.first && current_frame <= range.last;
++}
++
++inline std::FILE *image_digest_out() {
++    static std::FILE *const out = [] {
++        const char *const path = std::getenv("W2048_IMAGE_DIGEST_OUT");
++        return (path != nullptr && *path != 0) ? std::fopen(path, "w") : nullptr;
++    }();
++    return out;
++}
++
++inline void image_emit(const char *format, ...) {
++    std::FILE *const out = image_digest_out();
++    va_list args;
++    if (out != nullptr) {
++        va_start(args, format);
++        std::vfprintf(out, format, args);
++        std::fflush(out);
++        va_end(args);
++        return;
++    }
++    va_start(args, format);
++    std::vprintf(format, args);
++    std::fflush(stdout);
++    va_end(args);
++}
++
++struct ImageInstanceInfo {
++    std::uint32_t id = 0;
++    std::uint32_t created_frame = 0;
++};
++
++inline std::mutex surface_instance_mutex;
++inline std::map<std::uint32_t, ImageInstanceInfo> surface_instance_map;
++inline std::atomic<std::uint32_t> next_image_instance_id{ 1 };
++
++inline void register_surface_image(const std::uint32_t address, const std::uint32_t frame) {
++    std::lock_guard<std::mutex> lock(surface_instance_mutex);
++    const std::uint32_t id = next_image_instance_id++;
++    surface_instance_map[address] = ImageInstanceInfo{ id, frame };
++}
++
++inline ImageInstanceInfo get_surface_instance(const std::uint32_t address) {
++    std::lock_guard<std::mutex> lock(surface_instance_mutex);
++    auto it = surface_instance_map.find(address);
++    if (it != surface_instance_map.end()) {
++        return it->second;
++    }
++    return ImageInstanceInfo{ 0, 0 };
++}
++
++inline std::mutex spirv_mutex;
++inline std::map<Sha256Hash, std::uint64_t> spirv_hash_map;
++
++inline void register_spirv(const Sha256Hash &gxp_hash, const std::uint64_t spirv_hash) {
++    std::lock_guard<std::mutex> lock(spirv_mutex);
++    spirv_hash_map[gxp_hash] = spirv_hash;
++}
++
++inline std::uint64_t get_spirv(const Sha256Hash &gxp_hash) {
++    std::lock_guard<std::mutex> lock(spirv_mutex);
++    auto it = spirv_hash_map.find(gxp_hash);
++    if (it != spirv_hash_map.end()) {
++        return it->second;
++    }
++    return 0;
++}
++
++struct RenderPassDetails {
++    const char *color_load = "unknown";
++    const char *color_store = "unknown";
++    const char *color_init_layout = "unknown";
++    const char *color_final_layout = "unknown";
++    const char *ds_load = "unknown";
++    const char *ds_store = "unknown";
++    const char *ds_init_layout = "unknown";
++    const char *ds_final_layout = "unknown";
++    bool is_color_transient = false;
++    bool force_load = false;
++    bool force_store = false;
++    bool no_color = false;
++};
++
++inline std::mutex render_pass_mutex;
++inline std::map<std::uint64_t, RenderPassDetails> render_pass_map;
++
++inline void register_render_pass(const std::uint64_t pass, const bool is_color_transient, const bool force_load, const bool force_store, const bool no_color) {
++    std::lock_guard<std::mutex> lock(render_pass_mutex);
++    RenderPassDetails d;
++    d.is_color_transient = is_color_transient;
++    d.force_load = force_load;
++    d.force_store = force_store;
++    d.no_color = no_color;
++    d.color_load = is_color_transient ? "DontCare" : "Load";
++    d.color_store = is_color_transient ? "DontCare" : "Store";
++    d.color_init_layout = is_color_transient ? "Undefined" : "General";
++    d.color_final_layout = "General";
++    d.ds_load = force_load ? "Load" : "Clear";
++    d.ds_store = force_store ? "Store" : "DontCare";
++    d.ds_init_layout = force_load ? "DepthStencilReadOnly" : "Undefined";
++    d.ds_final_layout = "DepthStencilReadOnly";
++    render_pass_map[pass] = d;
++}
++
++inline RenderPassDetails get_render_pass_details(const std::uint64_t pass) {
++    std::lock_guard<std::mutex> lock(render_pass_mutex);
++    auto it = render_pass_map.find(pass);
++    if (it != render_pass_map.end()) {
++        return it->second;
++    }
++    return RenderPassDetails{};
++}
++
++struct BoundSurfaceTexture {
++    bool active = false;
++    std::uint32_t unit = 0;
++    bool is_vertex = false;
++    std::uint32_t address = 0;
++    std::uint32_t width = 0;
++    std::uint32_t height = 0;
++    std::uint32_t stride = 0;
++    std::uint32_t instance_id = 0;
++    std::uint32_t created_frame = 0;
++};
++
++inline BoundSurfaceTexture current_surface_textures[32];
++inline std::uint32_t image_draw_index = 0;
++inline std::uint32_t last_image_frame = 0;
++inline std::map<std::uint32_t, int> last_draw_by_surface;
++inline std::set<std::uint32_t> targets_printed_this_frame;
++
++inline std::uint8_t half_to_u8(const std::uint16_t h) {
++    const std::uint32_t sign = (h >> 15) & 1;
++    const std::uint32_t exp = (h >> 10) & 0x1f;
++    const std::uint32_t mant = h & 0x3ff;
++    if (exp == 0) return 0;
++    if (exp == 31) return 255;
++    float val = std::ldexp(static_cast<float>(mant + 1024) / 1024.0f, static_cast<int>(exp) - 15);
++    if (sign) val = -val;
++    if (val < 0.0f) val = 0.0f;
++    if (val > 1.0f) val = 1.0f;
++    return static_cast<std::uint8_t>(val * 255.0f + 0.5f);
++}
++
++inline std::uint32_t to_rgba(const std::uint32_t val) {
++    const std::uint32_t r = val & 0xFF;
++    const std::uint32_t g = (val >> 8) & 0xFF;
++    const std::uint32_t b = (val >> 16) & 0xFF;
++    const std::uint32_t a = (val >> 24) & 0xFF;
++    return (r << 24) | (g << 16) | (b << 8) | a;
++}
++
++/* A digest of a piece of guest memory, through the renderer's own hashing (util/hash.h). */
++inline std::uint64_t digest(const void *data, const std::size_t size) {
++    const Sha256Hash hash = sha256(data, size);
++    std::uint64_t value = 0;
++    std::memcpy(&value, hash.data(), sizeof value);
++    return value;
++}
++
++struct ImageDigestInfo {
++    std::uint64_t hash = 0;
++    std::uint32_t samples[5] = { 0, 0, 0, 0, 0 };
++};
++
++inline ImageDigestInfo sample_image(const std::vector<std::uint32_t> &pixels, const std::uint32_t width,
++                                    const std::uint32_t height, const std::uint32_t bpp) {
++    ImageDigestInfo info;
++    if (pixels.empty() || width == 0 || height == 0) {
++        return info;
++    }
++    info.hash = digest(pixels.data(), pixels.size() * sizeof(std::uint32_t));
++
++    if (bpp == 8 && pixels.size() >= static_cast<std::size_t>(width) * height * 2) {
++        const auto *const half = reinterpret_cast<const std::uint16_t *>(pixels.data());
++        auto sample_at = [&](std::size_t idx) -> std::uint32_t {
++            const std::uint16_t *const p = half + idx * 4;
++            const std::uint8_t r = half_to_u8(p[0]);
++            const std::uint8_t g = half_to_u8(p[1]);
++            const std::uint8_t b = half_to_u8(p[2]);
++            const std::uint8_t a = half_to_u8(p[3]);
++            return (static_cast<std::uint32_t>(r) << 24) | (static_cast<std::uint32_t>(g) << 16)
++                | (static_cast<std::uint32_t>(b) << 8) | static_cast<std::uint32_t>(a);
++        };
++        info.samples[0] = sample_at(0);
++        info.samples[1] = sample_at(width - 1);
++        info.samples[2] = sample_at(static_cast<std::size_t>(height / 2) * width + (width / 2));
++        info.samples[3] = sample_at(static_cast<std::size_t>(height - 1) * width);
++        info.samples[4] = sample_at(static_cast<std::size_t>(height - 1) * width + (width - 1));
++    } else if (pixels.size() >= static_cast<std::size_t>(width) * height) {
++        info.samples[0] = to_rgba(pixels[0]);
++        info.samples[1] = to_rgba(pixels[width - 1]);
++        info.samples[2] = to_rgba(pixels[static_cast<std::size_t>(height / 2) * width + (width / 2)]);
++        info.samples[3] = to_rgba(pixels[static_cast<std::size_t>(height - 1) * width]);
++        info.samples[4] = to_rgba(pixels[static_cast<std::size_t>(height - 1) * width + (width - 1)]);
++    }
++    return info;
++}
++
++/* A digest of several values: appended in the order given and hashed together, so a line stays one
++ * field while covering the whole input. */
++inline void digest_add(std::vector<std::uint8_t> &out, const void *data, const std::size_t size) {
++    const auto *const bytes = static_cast<const std::uint8_t *>(data);
++    out.insert(out.end(), bytes, bytes + size);
++}
++
++template <typename T>
++inline void digest_add(std::vector<std::uint8_t> &out, const T &value) {
++    digest_add(out, &value, sizeof value);
++}
++
++inline std::uint64_t digest_of(const std::vector<std::uint8_t> &bytes) {
++    return bytes.empty() ? 0 : digest(bytes.data(), bytes.size());
++}
++
++/* What a draw reads: the data pointer, the length the renderer will read from it, and a digest of
++ * those bytes. The read is what the draw is about to do anyway (the renderer reads the same range
++ * through the same memory), so the only guard needed is that the page is one the guest allocated. */
++struct ReadRange {
++    std::uint32_t address = 0;
++    std::size_t size = 0;
++    std::uint64_t hash = 0;
++};
++
++inline ReadRange read_range(MemState &mem, const std::uint32_t address, const std::size_t size) {
++    ReadRange range;
++    range.address = address;
++    range.size = size;
++    if (address != 0 && size != 0 && is_valid_addr(mem, address & 0xFFFFF000u)) {
++        const std::uint8_t *const data = mem.memory.get() + address;
++        range.hash = digest(data, size);
++    }
++    return range;
++}
++
++/* Vertex streams captured at draw time for inclusion in the capture (format kind 8).
++ * Enabled in batch.cpp before a captured draw runs, filled in bind_vertex_streams (vulkan/scene.cpp),
++ * and attached to the command's aux blob in batch.cpp's after_command. */
++struct CapturedStream {
++    std::uint32_t address = 0;
++    std::uint32_t size = 0;
++    std::vector<std::uint8_t> bytes;
++};
++
++inline std::vector<CapturedStream> current_draw_streams;
++inline bool capturing_draw_streams = false;
++
++inline void capture_vertex_stream(MemState &mem, const std::uint32_t address, const std::size_t size) {
++    if (!capturing_draw_streams || address == 0 || size == 0) {
++        return;
++    }
++    if (size <= 64u * 1024u * 1024u && static_cast<std::uint64_t>(address) + size <= 0x100000000ull
++        && is_valid_addr(mem, address & 0xFFFFF000u)
++        && is_valid_addr(mem, (address + size - 1) & 0xFFFFF000u)) {
++        CapturedStream s;
++        s.address = address;
++        s.size = static_cast<std::uint32_t>(size);
++        const std::uint8_t *const ptr = mem.memory.get() + address;
++        s.bytes.assign(ptr, ptr + size);
++        current_draw_streams.push_back(std::move(s));
++    }
++}
++
++} // namespace port_trace
++
++namespace renderer::vulkan {
++class VKContext;
++}
++
++namespace port_trace {
++void image_digest_draw(renderer::vulkan::VKContext &context, MemState &mem);
++} // namespace port_trace
+diff --git a/vita3k/renderer/src/shaders.cpp b/vita3k/renderer/src/shaders.cpp
+index 50cdfc7a..0b9942ee 100644
+--- a/vita3k/renderer/src/shaders.cpp
++++ b/vita3k/renderer/src/shaders.cpp
+@@ -15,6 +15,7 @@
+ // with this program; if not, write to the Free Software Foundation, Inc.,
+ // 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
+ 
++#include <features/state.h>
+ #include <renderer/shaders.h>
+ 
+ #include <renderer/vulkan/state.h>
+@@ -142,6 +143,74 @@ static Sha256Hash get_shader_hash(const SceGxmProgram &program) {
+     return hash_bytes;
+ }
+ 
++Sha256Hash get_shader_inputs_hash(shader::Target target, const SceGxmProgram &program, const FeatureState &features, const shader::Hints &hints, bool maskupdate) {
++    std::vector<uint8_t> buf;
++    buf.reserve(128);
++
++    buf.push_back(static_cast<uint8_t>(target));
++    buf.push_back(static_cast<uint8_t>(maskupdate ? 1 : 0));
++    const bool is_frag = program.is_fragment();
++    buf.push_back(static_cast<uint8_t>(is_frag ? 1 : 0));
++
++    // The 10 FeatureState flags that the translator reads
++    uint16_t feature_bits = 0;
++    if (features.support_shader_interlock)         feature_bits |= (1 << 0);
++    if (features.support_texture_barrier)          feature_bits |= (1 << 1);
++    if (features.direct_fragcolor)                 feature_bits |= (1 << 2);
++    if (features.preserve_f16_nan_as_u16)          feature_bits |= (1 << 3);
++    if (features.support_unknown_format)           feature_bits |= (1 << 4);
++    if (features.support_rgb_attributes)           feature_bits |= (1 << 5);
++    if (features.use_mask_bit)                     feature_bits |= (1 << 6);
++    if (features.enable_memory_mapping)            feature_bits |= (1 << 7);
++    if (features.support_scaled_attribute_formats) feature_bits |= (1 << 8);
++    if (features.use_texture_viewport)             feature_bits |= (1 << 9);
++
++    const uint8_t fb_low = static_cast<uint8_t>(feature_bits & 0xFF);
++    const uint8_t fb_high = static_cast<uint8_t>((feature_bits >> 8) & 0xFF);
++    buf.push_back(fb_low);
++    buf.push_back(fb_high);
++
++    if (is_frag) {
++        // Color format
++        const uint32_t cf = static_cast<uint32_t>(hints.color_format);
++        const uint8_t *cf_bytes = reinterpret_cast<const uint8_t *>(&cf);
++        buf.insert(buf.end(), cf_bytes, cf_bytes + sizeof(cf));
++
++        // Fragment textures
++        const uint8_t *tex_bytes = reinterpret_cast<const uint8_t *>(hints.fragment_textures);
++        buf.insert(buf.end(), tex_bytes, tex_bytes + sizeof(hints.fragment_textures));
++    } else {
++        // Vertex textures
++        const uint8_t *tex_bytes = reinterpret_cast<const uint8_t *>(hints.vertex_textures);
++        buf.insert(buf.end(), tex_bytes, tex_bytes + sizeof(hints.vertex_textures));
++
++        // Vertex attributes. Serialised field by field: SceGxmVertexAttribute has a padding
++        // byte after componentCount, and these structs are copied verbatim out of guest
++        // memory, so hashing their raw bytes would make the key depend on that padding.
++        const uint32_t attr_count = (hints.attributes != nullptr) ? static_cast<uint32_t>(hints.attributes->size()) : 0;
++        const uint8_t *ac_bytes = reinterpret_cast<const uint8_t *>(&attr_count);
++        buf.insert(buf.end(), ac_bytes, ac_bytes + sizeof(attr_count));
++        for (uint32_t i = 0; i < attr_count; ++i) {
++            const SceGxmVertexAttribute &attr = (*hints.attributes)[i];
++            const uint32_t fields[5] = { attr.streamIndex, attr.offset, static_cast<uint32_t>(attr.format), attr.componentCount, attr.regIndex };
++            const uint8_t *f_bytes = reinterpret_cast<const uint8_t *>(fields);
++            buf.insert(buf.end(), f_bytes, f_bytes + sizeof(fields));
++        }
++    }
++
++    return sha256(buf.data(), buf.size());
++}
++
++std::string get_shader_cache_key(const std::string &shader_version, const std::string &prog_hash_text, const std::string &inputs_hash_text) {
++    return fmt::format("{}-{}-{}", shader_version, prog_hash_text, inputs_hash_text);
++}
++
++std::string get_shader_cache_filename(const std::string &shader_version, const SceGxmProgram &program, shader::Target target, const FeatureState &features, const shader::Hints &hints, bool maskupdate, const char *ext) {
++    const std::string prog_hash_text = hex_string(get_shader_hash(program));
++    const std::string inputs_hash_text = hex_string(get_shader_inputs_hash(target, program, features, hints, maskupdate));
++    return fmt::format("{}.{}", get_shader_cache_key(shader_version, prog_hash_text, inputs_hash_text), ext);
++}
++
+ template <typename R>
+ static R load_shader_generic(const fs::path &shader_path) {
+     std::size_t read_size = 0;
+@@ -158,10 +227,10 @@ static R load_shader_generic(const fs::path &shader_path) {
+ }
+ 
+ static shader::GeneratedShader load_shader_generic(shader::Target target, const SceGxmProgram &program, const FeatureState &features, const shader::Hints &hints, bool maskupdate, const fs::path &shader_cache_path, const fs::path &shaderlog_path, const char *shader_type_str, const std::string &shader_version, bool shader_cache) {
+-    // TODO: no need to recompute the hash here
+     const std::string hash_text = hex_string(get_shader_hash(program));
+-    // Set Shader Hash with Version
+-    const std::string hash_hex_ver = fmt::format("{}-{}", shader_version, hash_text);
++    const std::string inputs_hash_text = hex_string(get_shader_inputs_hash(target, program, features, hints, maskupdate));
++    // Set Shader Hash with Version and Translation Inputs
++    const std::string hash_hex_ver = get_shader_cache_key(shader_version, hash_text, inputs_hash_text);
+     const auto get_shader_path = [&](const char *ext) {
+         return shader_cache_path / fmt::format("{}.{}", hash_hex_ver, ext);
+     };
+@@ -183,7 +252,7 @@ static shader::GeneratedShader load_shader_generic(shader::Target target, const
+         }
+     }
+ 
+-    LOG_INFO("Generating {} shader {}", shader_type_str, hash_text);
++    LOG_INFO("Generating {} shader {} (inputs {})", shader_type_str, hash_text, inputs_hash_text);
+ 
+     fs::create_directories(shaderlog_path);
+ 
+diff --git a/vita3k/renderer/src/texture/format.cpp b/vita3k/renderer/src/texture/format.cpp
+index 32be7a34..50704085 100644
+--- a/vita3k/renderer/src/texture/format.cpp
++++ b/vita3k/renderer/src/texture/format.cpp
+@@ -466,8 +466,11 @@ uint32_t get_compressed_size(SceGxmTextureBaseFormat base_format, uint32_t width
+  *
+  * \param block_storage     pointer to the block to decompress.
+  * \param image             pointer to image where the decompressed pixel data should be stored.
++ * \param always_four_colour  BC2 and BC3 store their alpha separately, so their colour half is always read
++ *                          in the four-colour form whatever the order of the two endpoint colours is.
++ *                          BC1 selects the form from that order, hence the wrapper below.
+  **/
+-static void decompress_block_bc1(const uint8_t *block_storage, uint32_t *image) {
++static void decompress_colour_block_bc1(const uint8_t *block_storage, uint32_t *image, bool always_four_colour) {
+     std::uint16_t n0 = static_cast<std::uint16_t>((block_storage[1] << 8) | block_storage[0]);
+     std::uint16_t n1 = static_cast<std::uint16_t>((block_storage[3] << 8) | block_storage[2]);
+ 
+@@ -491,7 +494,7 @@ static void decompress_block_bc1(const uint8_t *block_storage, uint32_t *image)
+     std::uint32_t c0 = 0xFF000000 | (b0 << 16) | (g0 << 8) | r0;
+     std::uint32_t c1 = 0xFF000000 | (b1 << 16) | (g1 << 8) | r1;
+ 
+-    if (n0 > n1) {
++    if (n0 > n1 || always_four_colour) {
+         std::uint8_t r2 = static_cast<uint8_t>((2 * r0 + r1 + 1) / 3);
+         std::uint8_t r3 = static_cast<uint8_t>((2 * r1 + r0 + 1) / 3);
+         std::uint8_t g2 = static_cast<uint8_t>((2 * g0 + g1 + 1) / 3);
+@@ -547,6 +550,16 @@ static void decompress_block_bc1(const uint8_t *block_storage, uint32_t *image)
+     }
+ }
+ 
++/**
++ * \brief Decompresses one block of a BC1 texture and stores the resulting pixels at the appropriate offset in 'image'.
++ *
++ * \param block_storage     pointer to the block to decompress.
++ * \param image             pointer to image where the decompressed pixel data should be stored.
++ **/
++static void decompress_block_bc1(const uint8_t *block_storage, uint32_t *image) {
++    decompress_colour_block_bc1(block_storage, image, false);
++}
++
+ /**
+  * \brief Decompresses one block of a alpha texture and stores the resulting pixels at the appropriate offset in 'image'.
+  *
+@@ -662,7 +675,7 @@ static void decompress_block_alpha_signed(const uint8_t *block_storage, uint8_t
+  * \param image             pointer to image where the decompressed pixel data should be stored.
+  **/
+ static void decompress_block_bc2(const uint8_t *block_storage, uint32_t *image) {
+-    decompress_block_bc1(block_storage + 8, image);
++    decompress_colour_block_bc1(block_storage + 8, image, true);
+ 
+     for (int i = 0; i < 8; i++) {
+         image[2 * i] = (((block_storage[i] & 0x0F) | ((block_storage[i] & 0x0F) << 4)) << 24) | (image[2 * i] & 0x00FFFFFF);
+@@ -677,7 +690,7 @@ static void decompress_block_bc2(const uint8_t *block_storage, uint32_t *image)
+  * \param image             pointer to image where the decompressed pixel data should be stored.
+  **/
+ static void decompress_block_bc3(const uint8_t *block_storage, uint32_t *image) {
+-    decompress_block_bc1(block_storage + 8, image);
++    decompress_colour_block_bc1(block_storage + 8, image, true);
+     decompress_block_alpha(block_storage, reinterpret_cast<std::uint8_t *>(image), 3, 4);
+ }
+ 
+diff --git a/vita3k/renderer/src/vulkan/pipeline_cache.cpp b/vita3k/renderer/src/vulkan/pipeline_cache.cpp
+index 38bf8426..7cad8396 100644
+--- a/vita3k/renderer/src/vulkan/pipeline_cache.cpp
++++ b/vita3k/renderer/src/vulkan/pipeline_cache.cpp
+@@ -21,6 +21,8 @@
+ #include <renderer/vulkan/state.h>
+ #include <renderer/vulkan/types.h>
+ 
++#include "../port_trace.h"
++
+ #include <gxm/functions.h>
+ #include <gxm/types.h>
+ #include <renderer/shaders.h>
+@@ -487,12 +489,18 @@ vk::PipelineShaderStageCreateInfo PipelineCache::retrieve_shader(const SceGxmPro
+         spec_info = is_srgb ? &srgb_info_true : &srgb_info_false;
+     }
+ 
++    const Sha256Hash inputs_hash = renderer::get_shader_inputs_hash(shader::Target::SpirVVulkan, *program, state.features, hints, maskupdate);
++    Sha256Hash lookup_key = hash;
++    for (size_t i = 0; i < 32; ++i) {
++        lookup_key[i] ^= inputs_hash[i];
++    }
++
+     vk::ShaderModule *shader_module;
+     {
+         // look if it is in the cache
+         std::unique_lock<std::mutex> lock(shaders_mutex);
+         auto &cache = masked_fetch ? masked_fetch_shaders : shaders;
+-        shader_module = &cache.insert({ hash, nullptr }).first->second;
++        shader_module = &cache.insert({ lookup_key, nullptr }).first->second;
+         if (*shader_module == shader_compiling) {
+             // another thread is compiling the same exact shader at the same time
+             // it's no use re-compiling it, so just wait for the other thread being done
+@@ -510,10 +518,6 @@ vk::PipelineShaderStageCreateInfo PipelineCache::retrieve_shader(const SceGxmPro
+ 
+     const bool listed = manifest_lists(state, shaders_mutex, hash);
+ 
+-    if (*shader_module == shader_compiling && !masked_fetch && listed) {
+-        precompile_shader(hash, false);
+-    }
+-
+     if (*shader_module != shader_compiling) {
+         vk::PipelineShaderStageCreateInfo shader_stage_info{
+             .stage = is_vertex ? vk::ShaderStageFlagBits::eVertex : vk::ShaderStageFlagBits::eFragment,
+@@ -535,6 +539,9 @@ vk::PipelineShaderStageCreateInfo PipelineCache::retrieve_shader(const SceGxmPro
+     const std::string version = masked_fetch ? shader_version + "-masked-fetch1" : shader_version;
+     shader::usse::SpirvCode source = load_spirv_shader(*program, features, true, hints, maskupdate, state.shaders_path, state.shaders_log_path, version, listed);
+ 
++    const uint64_t spirv_hash = port_trace::digest(source.data(), sizeof(uint32_t) * source.size());
++    port_trace::register_spirv(hash, spirv_hash);
++
+     vk::ShaderModuleCreateInfo shader_info{
+         .codeSize = sizeof(uint32_t) * source.size(),
+         .pCode = source.data()
+@@ -606,8 +613,10 @@ vk::RenderPass PipelineCache::retrieve_render_pass(vk::Format format, bool force
+ 
+     auto it = render_passes_map.find(format);
+ 
+-    if (it != render_passes_map.end())
++    if (it != render_passes_map.end()) {
++        port_trace::register_render_pass(reinterpret_cast<std::uintptr_t>(static_cast<VkRenderPass>(it->second)), is_color_transient, force_load, force_store, no_color);
+         return it->second;
++    }
+ 
+     // create a new render pass for this format
+ 
+@@ -740,9 +749,11 @@ vk::RenderPass PipelineCache::retrieve_render_pass(vk::Format format, bool force
+         pass_info.setDependencyCount(3);
+     }
+ 
+-    render_passes_map[format] = state.device.createRenderPass(pass_info);
++    vk::RenderPass pass = state.device.createRenderPass(pass_info);
++    render_passes_map[format] = pass;
++    port_trace::register_render_pass(reinterpret_cast<std::uintptr_t>(static_cast<VkRenderPass>(pass)), is_color_transient, force_load, force_store, no_color);
+ 
+-    return render_passes_map[format];
++    return pass;
+ }
+ 
+ vk::PipelineVertexInputStateCreateInfo PipelineCache::get_vertex_input_state(const SceGxmVertexProgram &vertex_program, MemState &mem) {
+@@ -1132,31 +1143,9 @@ vk::ShaderModule PipelineCache::precompile_shader(const Sha256Hash &hash, bool s
+             return it->second;
+     }
+ 
+-    if (!fs::exists(state.shaders_path) || fs::is_empty(state.shaders_path))
+-        return nullptr;
+-
+-    if (!manifest_lists(state, shaders_mutex, hash))
+-        return nullptr;
+-
+-    Sha256Hash shader_hash;
+-    memcpy(shader_hash.data(), hash.data(), sizeof(Sha256Hash));
+-    const std::string shader_file_name = fmt::format("vk{}-{}.spv", shader::CURRENT_VERSION, hex_string(shader_hash));
+-    const std::vector<uint32_t> source = renderer::pre_load_shader_spirv(state.shaders_path / shader_file_name);
+-
+-    if (source.empty())
+-        return nullptr;
+-
+-    vk::ShaderModuleCreateInfo shader_info{
+-        .codeSize = sizeof(uint32_t) * source.size(),
+-        .pCode = source.data()
+-    };
+-
+-    vk::ShaderModule shader = state.device.createShaderModule(shader_info);
+-    {
+-        std::lock_guard<std::mutex> guard(shaders_mutex);
+-        shaders[hash] = shader;
+-    }
+-
+-    return shader;
++    // Disk shader cache is keyed on program + translation inputs (hints, maskupdate, features).
++    // A raw program hash cannot determine the translation variant, and old two-part
++    // vk{ver}-{prog}.spv cache files are ignored.
++    return nullptr;
+ }
+ } // namespace renderer::vulkan
+diff --git a/vita3k/renderer/src/vulkan/scene.cpp b/vita3k/renderer/src/vulkan/scene.cpp
+index acd85ab5..eb5cd5c6 100644
+--- a/vita3k/renderer/src/vulkan/scene.cpp
++++ b/vita3k/renderer/src/vulkan/scene.cpp
+@@ -21,10 +21,346 @@
+ #include <renderer/vulkan/gxm_to_vulkan.h>
+ 
+ #include <config/state.h>
++#include <mem/functions.h>
+ #include <spdlog/fmt/bin_to_hex.h>
+ 
+ #include <util/log.h>
+ 
++#include "../port_trace.h"
++
++/* Renderer-port trace and digest (see src/renderer/vita3k-recorder.patch and port_trace.h):
++ * with W2048_TRACE_DRAW set, the Vulkan draw path prints what it was asked for, what it binds, and
++ * the two points where it returns without drawing anything - which is how a "draws run but nothing
++ * appears" bug is located; with W2048_DIGEST set it also prints one canonical digest line per draw
++ * of everything the draw reads, so two runs can be compared for the *bytes* behind identical draws.
++ * Both are inert unless their variable is set. */
++namespace port_trace {
++inline const char *name(SceGxmPrimitiveType type) {
++    switch (type) {
++    case SCE_GXM_PRIMITIVE_TRIANGLES: return "triangles";
++    case SCE_GXM_PRIMITIVE_TRIANGLE_STRIP: return "triangle-strip";
++    case SCE_GXM_PRIMITIVE_TRIANGLE_FAN: return "triangle-fan";
++    case SCE_GXM_PRIMITIVE_LINES: return "lines";
++    case SCE_GXM_PRIMITIVE_POINTS: return "points";
++    default: return "other";
++    }
++}
++
++/* The uniform blocks a draw will read, stashed where the upload happens (set_uniform_buffer below):
++ * the draw itself only has the uploaded copies, and what the comparison cares about is the guest
++ * bytes the upload came from. Indexed [fragment ? 1 : 0][block]. */
++ReadRange uniform_digest[2][SCE_GXM_REAL_MAX_UNIFORM_BUFFER];
++
++/* The vertex streams a draw will read, stashed in `bind_vertex_streams`, which *consumes* the guest
++ * stream state (it clears `data` and `size` once it has bound or mapped them). In the mapping path
++ * the GPU reads those guest bytes directly, so this is the data the draw really uses - and the one
++ * input a capture is most likely to have snapshotted at the wrong moment. */
++ReadRange stream_digest[SCE_GXM_MAX_VERTEX_STREAMS];
++
++/* One line per draw, of everything the draw reads and the state it reads it with (port_trace.h has
++ * the gating and the hashing). A comparison of two of these logs answers the question the draw trace
++ * cannot: the draws may be identical while the *bytes* behind them are not - which is exactly what a
++ * capture, whose pages are a snapshot taken at flush time, cannot rule out on its own. Fields, so a
++ * diff points at one of them:
++ *
++ *   target   the colour surface (address, size, format) and the depth surface behind it
++ *   prog     the vertex and fragment program hashes the renderer built
++ *   state    one digest over the whole GXM record state (cull, depth/stencil, region clip, viewport
++ *            flip, writing mask, and the fragment pipeline's blend attachment)
++ *   streams  per vertex stream: guest address, the length the renderer will read, and its digest
++ *   idx      the index buffer: guest address, count, format, digest
++ *   ubuf     per uniform block: the guest bytes the upload came from, digested
++ *   draws    the draw's own parameters (primitive, count, instances, max index)
++ *
++ * Textures are not in this line: the renderer binds them as it walks the command stream, so they are
++ * digested where they are set (sync_texture, vulkan/texture.cpp) and print as `port-digest-tex`. */
++void digest_draw(renderer::vulkan::VKContext &context, MemState &mem, const SceGxmPrimitiveType type,
++    const SceGxmIndexFormat format, Ptr<void> indices, const std::size_t count,
++    const std::uint32_t instance_count, const std::uint32_t max_index) {
++    const renderer::GxmRecordState &record = context.record;
++    const SceGxmVertexProgram *const vertex_program = record.vertex_program.get(mem);
++    const SceGxmFragmentProgram *const fragment_program = record.fragment_program.get(mem);
++
++    /* The program hashes the renderer itself built, truncated to 64 bits: they identify the program
++     * (and so the shaders) on both sides, where the guest pointers would not. */
++    const Sha256Hash empty_program{};
++    std::uint64_t vertex_hash = 0;
++    std::uint64_t fragment_hash = 0;
++    std::memcpy(&vertex_hash, vertex_program != nullptr ? vertex_program->renderer_data->hash.data() : empty_program.data(), sizeof vertex_hash);
++    std::memcpy(&fragment_hash, fragment_program != nullptr ? fragment_program->renderer_data->hash.data() : empty_program.data(), sizeof fragment_hash);
++
++    std::vector<std::uint8_t> state;
++    digest_add(state, record.color_base_format);
++    digest_add(state, record.cull_mode);
++    digest_add(state, record.two_sided);
++    digest_add(state, record.front_polygon_mode);
++    digest_add(state, record.back_polygon_mode);
++    digest_add(state, record.front_stencil_state_op);
++    digest_add(state, record.back_stencil_state_op);
++    digest_add(state, record.front_depth_func);
++    digest_add(state, record.back_depth_func);
++    digest_add(state, record.front_depth_write_mode);
++    digest_add(state, record.back_depth_write_mode);
++    digest_add(state, record.front_side_fragment_program_mode);
++    digest_add(state, record.back_side_fragment_program_mode);
++    digest_add(state, record.is_maskupdate);
++    digest_add(state, record.is_gamma_corrected);
++    digest_add(state, record.viewport_flat);
++    digest_add(state, record.viewport_flip);
++    digest_add(state, record.z_offset);
++    digest_add(state, record.z_scale);
++    digest_add(state, record.front_stencil_state_values);
++    digest_add(state, record.back_stencil_state_values);
++    digest_add(state, record.line_width);
++    digest_add(state, record.depth_bias_unit);
++    digest_add(state, record.depth_bias_slope);
++    digest_add(state, record.region_clip_min);
++    digest_add(state, record.region_clip_max);
++    digest_add(state, record.writing_mask);
++    digest_add(state, record.color_surface);
++    digest_add(state, record.depth_stencil_surface);
++    if (fragment_program != nullptr) {
++        /* The blend attachment the renderer built from the patcher's SceGxmBlendInfo: it is not in
++         * guest memory, and its absence is not the same as zeros (see the blend-state fix in
++         * docs/notes/renderer-port.md), so it belongs in the state digest. */
++        digest_add(state, reinterpret_cast<const renderer::vulkan::VKFragmentProgram *>(fragment_program->renderer_data.get())->blending);
++    }
++
++    /* The whole line is built first and written once: several printf calls can be spliced by another
++     * thread's log write in the middle of the line, which is exactly the kind of artefact the digest
++     * exists to avoid (port_trace.h has the details). */
++    std::string line;
++    char field[256];
++    std::snprintf(field, sizeof field,
++        "port-digest: f=%u target 0x%08x+%ux%u/%u fmt %d depth 0x%08x+%u prog %016llx/%016llx "
++        "state %016llx draws %d/%zu/%u/%u",
++        current_frame, record.color_surface.data.address(), record.color_surface.width,
++        record.color_surface.height, record.color_surface.strideInPixels,
++        static_cast<int>(record.color_surface.colorFormat),
++        record.depth_stencil_surface.depth_data.address(), static_cast<unsigned>(record.depth_stencil_surface._stride),
++        static_cast<unsigned long long>(vertex_hash), static_cast<unsigned long long>(fragment_hash),
++        static_cast<unsigned long long>(digest_of(state)), static_cast<int>(type), count, instance_count,
++        static_cast<unsigned>(max_index));
++    line += field;
++
++    if (vertex_program != nullptr) {
++        for (std::size_t i = 0; i < SCE_GXM_MAX_VERTEX_STREAMS; i++) {
++            const ReadRange &range = stream_digest[i];
++            if (range.address == 0 && range.size == 0) {
++                continue;
++            }
++            std::snprintf(field, sizeof field, " stream%zu 0x%08x+%zu=%016llx", i, range.address, range.size,
++                static_cast<unsigned long long>(range.hash));
++            line += field;
++        }
++    }
++
++    const std::size_t index_size = count * (format == SCE_GXM_INDEX_FORMAT_U16 ? 2 : 4);
++    const ReadRange index_range = read_range(mem, indices.address(), index_size);
++    std::snprintf(field, sizeof field, " idx 0x%08x+%zu=%016llx", index_range.address, index_range.size,
++        static_cast<unsigned long long>(index_range.hash));
++    line += field;
++
++    for (std::size_t domain = 0; domain < 2; domain++) {
++        const renderer::ShaderProgram *const program = domain == 0
++            ? static_cast<const renderer::ShaderProgram *>(vertex_program != nullptr ? vertex_program->renderer_data.get() : nullptr)
++            : static_cast<const renderer::ShaderProgram *>(fragment_program != nullptr ? fragment_program->renderer_data.get() : nullptr);
++        if (program == nullptr) {
++            continue;
++        }
++        const std::size_t blocks = std::min<std::size_t>(program->buffer_count, SCE_GXM_REAL_MAX_UNIFORM_BUFFER);
++        for (std::size_t block = 0; block < blocks; block++) {
++            const ReadRange &range = uniform_digest[domain][block];
++            if (range.address == 0 && range.size == 0) {
++                continue;
++            }
++            std::snprintf(field, sizeof field, " ubuf%s%zu 0x%08x+%zu=%016llx", domain == 0 ? "v" : "f", block,
++                range.address, range.size, static_cast<unsigned long long>(range.hash));
++            line += field;
++        }
++    }
++
++    emit("%s\n", line.c_str());
++}
++
++void image_digest_draw(renderer::vulkan::VKContext &context, MemState &mem) {
++    if (current_frame != last_image_frame) {
++        last_image_frame = current_frame;
++        image_draw_index = 0;
++        last_draw_by_surface.clear();
++        targets_printed_this_frame.clear();
++    }
++
++    const renderer::GxmRecordState &record = context.record;
++    const std::uint32_t target_addr = record.color_surface.data.address();
++
++    // Once per frame in the selected range, print the render targets that exist as far as this frame is concerned
++    if (image_draw_index == 0) {
++        const auto targets = context.state.surface_cache.get_color_surfaces_info();
++        for (const auto &t : targets) {
++            if (targets_printed_this_frame.insert(t.address).second) {
++                auto inst = port_trace::get_surface_instance(t.address);
++                const std::uint32_t iid = inst.id != 0 ? inst.id : t.instance_id;
++                const std::uint32_t ifr = inst.created_frame != 0 ? inst.created_frame : t.created_frame;
++                image_emit("port-image-target: f=%u addr 0x%08x %ux%u gxm_fmt %d vk_fmt %d inst=%u/<created f=%u>\n",
++                           current_frame, t.address, t.width, t.height,
++                           static_cast<int>(t.gxm_format), static_cast<int>(t.vk_format),
++                           iid, ifr);
++            }
++        }
++    }
++    if (targets_printed_this_frame.insert(target_addr).second) {
++        const auto opt = context.state.surface_cache.get_color_surface_info(target_addr);
++        if (opt.has_value()) {
++            auto inst = port_trace::get_surface_instance(target_addr);
++            const std::uint32_t iid = inst.id != 0 ? inst.id : opt->instance_id;
++            const std::uint32_t ifr = inst.created_frame != 0 ? inst.created_frame : opt->created_frame;
++            image_emit("port-image-target: f=%u addr 0x%08x %ux%u gxm_fmt %d vk_fmt %d inst=%u/<created f=%u>\n",
++                       current_frame, opt->address, opt->width, opt->height,
++                       static_cast<int>(opt->gxm_format), static_cast<int>(opt->vk_format),
++                       iid, ifr);
++        }
++    }
++
++    // Provenance: d= of the last draw in this frame that rendered into the same surface address
++    std::string last_str = "-";
++    const auto it = last_draw_by_surface.find(target_addr);
++    if (it != last_draw_by_surface.end()) {
++        last_str = std::to_string(it->second);
++    }
++    last_draw_by_surface[target_addr] = static_cast<int>(image_draw_index);
++
++    // Target instance id and created frame
++    auto target_inst = port_trace::get_surface_instance(target_addr);
++    if (target_inst.id == 0) {
++        const auto cs_info = context.state.surface_cache.get_color_surface_info(target_addr);
++        if (cs_info.has_value()) {
++            target_inst.id = cs_info->instance_id;
++            target_inst.created_frame = cs_info->created_frame;
++        }
++    }
++    char target_inst_buf[64];
++    if (target_inst.id != 0) {
++        std::snprintf(target_inst_buf, sizeof target_inst_buf, "inst=%u/<created f=%u>",
++                      target_inst.id, target_inst.created_frame);
++    } else {
++        std::snprintf(target_inst_buf, sizeof target_inst_buf, "inst=?/<created f=?>");
++    }
++
++    // Render pass load/store and layouts
++    const RenderPassDetails rpd = port_trace::get_render_pass_details(
++        reinterpret_cast<std::uintptr_t>(static_cast<VkRenderPass>(context.current_render_pass)));
++
++    // SPIR-V hashes
++    std::uint64_t vs_spirv = 0;
++    std::uint64_t fs_spirv = 0;
++    if (context.record.vertex_program.get(mem) && context.record.vertex_program.get(mem)->renderer_data) {
++        vs_spirv = port_trace::get_spirv(context.record.vertex_program.get(mem)->renderer_data->hash);
++    }
++    if (context.record.fragment_program.get(mem) && context.record.fragment_program.get(mem)->renderer_data) {
++        fs_spirv = port_trace::get_spirv(context.record.fragment_program.get(mem)->renderer_data->hash);
++    }
++    char spirv_buf[64];
++    if (vs_spirv != 0 && fs_spirv != 0) {
++        std::snprintf(spirv_buf, sizeof spirv_buf, "spirv=%016llx/%016llx",
++                      static_cast<unsigned long long>(vs_spirv),
++                      static_cast<unsigned long long>(fs_spirv));
++    } else if (vs_spirv != 0) {
++        std::snprintf(spirv_buf, sizeof spirv_buf, "spirv=%016llx/?",
++                      static_cast<unsigned long long>(vs_spirv));
++    } else if (fs_spirv != 0) {
++        std::snprintf(spirv_buf, sizeof spirv_buf, "spirv=?/%016llx",
++                      static_cast<unsigned long long>(fs_spirv));
++    } else {
++        std::snprintf(spirv_buf, sizeof spirv_buf, "spirv=?");
++    }
++
++    // Readback of the colour surface image
++    const auto target_opt = context.state.surface_cache.get_color_surface_info(target_addr);
++    const std::uint32_t bpp = target_opt ? target_opt->bpp : 4;
++    const std::vector<std::uint32_t> pixels = context.state.surface_cache.dump_frame(
++        record.color_surface.data, record.color_surface.width, record.color_surface.height,
++        record.color_surface.strideInPixels);
++    const ImageDigestInfo info = sample_image(pixels, record.color_surface.width,
++                                              record.color_surface.height, bpp);
++
++    std::string line;
++    char buf[512];
++    std::snprintf(buf, sizeof buf,
++        "port-image: f=%u d=%u target 0x%08x %ux%u fmt %d %s load=%s store=%s init_layout=%s final_layout=%s digest %016llx "
++        "samples [0x%08x,0x%08x,0x%08x,0x%08x,0x%08x] last=%s %s",
++        current_frame, image_draw_index, target_addr,
++        record.color_surface.width, record.color_surface.height,
++        static_cast<int>(record.color_surface.colorFormat),
++        target_inst_buf,
++        rpd.color_load, rpd.color_store, rpd.color_init_layout, rpd.color_final_layout,
++        static_cast<unsigned long long>(info.hash),
++        info.samples[0], info.samples[1], info.samples[2], info.samples[3], info.samples[4],
++        last_str.c_str(), spirv_buf);
++    line += buf;
++
++    // For each texture binding whose guest address is one of the render targets this frame:
++    for (std::size_t i = 0; i < 32; i++) {
++        const bool is_vert = (i >= SCE_GXM_MAX_TEXTURE_UNITS);
++        const std::size_t unit_idx = is_vert ? i - SCE_GXM_MAX_TEXTURE_UNITS : i;
++        const auto &desc = is_vert ? context.vertex_textures[unit_idx] : context.fragment_textures[unit_idx];
++        if (desc.sampler == nullptr && desc.imageView == nullptr) {
++            continue;
++        }
++        const auto &bst = current_surface_textures[i];
++        if (!bst.active) {
++            continue;
++        }
++
++        if (targets_printed_this_frame.insert(bst.address).second) {
++            const auto t_opt = context.state.surface_cache.get_color_surface_info(bst.address);
++            if (t_opt) {
++                auto inst = port_trace::get_surface_instance(bst.address);
++                const std::uint32_t iid = inst.id != 0 ? inst.id : t_opt->instance_id;
++                const std::uint32_t ifr = inst.created_frame != 0 ? inst.created_frame : t_opt->created_frame;
++                image_emit("port-image-target: f=%u addr 0x%08x %ux%u gxm_fmt %d vk_fmt %d inst=%u/<created f=%u>\n",
++                           current_frame, t_opt->address, t_opt->width, t_opt->height,
++                           static_cast<int>(t_opt->gxm_format), static_cast<int>(t_opt->vk_format),
++                           iid, ifr);
++            }
++        }
++
++        const auto s_opt = context.state.surface_cache.get_color_surface_info(bst.address);
++        const std::uint32_t tw = s_opt ? s_opt->width : bst.width;
++        const std::uint32_t th = s_opt ? s_opt->height : bst.height;
++        const std::uint32_t tbpp = s_opt ? s_opt->bpp : 4;
++        const std::vector<std::uint32_t> tex_pixels = context.state.surface_cache.dump_frame(
++            Ptr<const void>(bst.address), tw, th, 0);
++        const ImageDigestInfo tinfo = sample_image(tex_pixels, tw, th, tbpp);
++
++        char tex_inst_buf[64];
++        if (bst.instance_id != 0) {
++            std::snprintf(tex_inst_buf, sizeof tex_inst_buf, "inst=%u/<created f=%u>",
++                          bst.instance_id, bst.created_frame);
++        } else {
++            auto t_inst = port_trace::get_surface_instance(bst.address);
++            if (t_inst.id != 0) {
++                std::snprintf(tex_inst_buf, sizeof tex_inst_buf, "inst=%u/<created f=%u>",
++                              t_inst.id, t_inst.created_frame);
++            } else {
++                std::snprintf(tex_inst_buf, sizeof tex_inst_buf, "inst=?/<created f=?>");
++            }
++        }
++
++        char tex_buf[256];
++        std::snprintf(tex_buf, sizeof tex_buf,
++            " tex unit=%zu%s addr=0x%08x %s digest=%016llx samples [0x%08x,0x%08x,0x%08x,0x%08x,0x%08x]",
++            unit_idx, is_vert ? "v" : "", bst.address, tex_inst_buf,
++            static_cast<unsigned long long>(tinfo.hash),
++            tinfo.samples[0], tinfo.samples[1], tinfo.samples[2], tinfo.samples[3], tinfo.samples[4]);
++        line += tex_buf;
++    }
++
++    image_emit("%s\n", line.c_str());
++    image_draw_index++;
++}
++} // namespace port_trace
++
+ namespace renderer::vulkan {
+ 
+ void set_uniform_buffer(VKContext &context, MemState &mem, const ShaderProgram *program, const bool vertex_shader, const int block_num, const int size, Ptr<uint8_t> data) {
+@@ -34,6 +370,9 @@ void set_uniform_buffer(VKContext &context, MemState &mem, const ShaderProgram *
+     }
+ 
+     const uint32_t data_size_upload = std::min<uint32_t>(size, program->uniform_buffer_sizes.at(block_num) * 4);
++    if (port_trace::digesting() && block_num >= 0 && block_num < SCE_GXM_REAL_MAX_UNIFORM_BUFFER) {
++        port_trace::uniform_digest[vertex_shader ? 0 : 1][block_num] = port_trace::read_range(mem, data.address(), data_size_upload);
++    }
+     if (context.state.features.enable_memory_mapping) {
+         if (context.state.mapping_method == MappingMethod::DoubleBuffer) {
+             // we must always cover everything as some small part of the buffer may get changed only
+@@ -264,6 +603,17 @@ static void bind_vertex_streams(VKContext &context, MemState &mem, uint32_t inst
+     }
+     max_stream_idx++;
+ 
++    if (port_trace::draw_enabled()) {
++        std::printf("port-trace:   vertex attributes %zu, attribute_infos %zu, max stream index %d\n",
++                    vertex_program.attributes.size(), vkvert->attribute_infos.size(), max_stream_idx);
++        for (std::size_t i = 0; i < state.vertex_streams.size(); i++) {
++            if (state.vertex_streams[i].data.address() != 0 || state.vertex_streams[i].size != 0) {
++                std::printf("port-trace:   stream %zu 0x%08x + %zu bytes\n", i,
++                            state.vertex_streams[i].data.address(), state.vertex_streams[i].size);
++            }
++        }
++    }
++
+     if (context.state.mapping_method == MappingMethod::DoubleBuffer) {
+         for (int i = 0; i < max_stream_idx; i++)
+             state.vertex_streams[i].size = 0;
+@@ -286,11 +636,28 @@ static void bind_vertex_streams(VKContext &context, MemState &mem, uint32_t inst
+         }
+     }
+ 
+-    if (max_stream_idx == 0)
++    if (max_stream_idx == 0) {
++        if (port_trace::draw_enabled()) {
++            std::printf("port-trace:   -> no vertex stream is bound (no attribute matches the "
++                        "translated program's attribute_infos), the draw is dropped\n");
++        }
+         return;
++    }
++
++    if (port_trace::digesting()) {
++        for (port_trace::ReadRange &range : port_trace::stream_digest) {
++            range = port_trace::ReadRange{};
++        }
++    }
+ 
+     for (int i = 0; i < max_stream_idx; i++) {
+         if (state.vertex_streams[i].data) {
++            if (port_trace::digesting()) {
++                port_trace::stream_digest[i] = port_trace::read_range(mem,
++                    state.vertex_streams[i].data.address(), state.vertex_streams[i].size);
++            }
++            port_trace::capture_vertex_stream(mem,
++                state.vertex_streams[i].data.address(), state.vertex_streams[i].size);
+             if (context.state.features.enable_memory_mapping) {
+                 auto [buffer, offset] = context.state.get_matching_mapping(state.vertex_streams[i].data.cast<void>());
+ 
+@@ -409,6 +776,44 @@ void draw(VKContext &context, SceGxmPrimitiveType type, SceGxmIndexFormat format
+ 
+     void *indices_ptr = indices.get(mem);
+ 
++    if (port_trace::draw_enabled()) {
++        const GxmRecordState &r = context.record;
++        std::printf("port-trace: draw %s, %zu indices (0x%08x, %s), %u instance(s), memory mapping %d, "
++                    "mapping method %d, pipeline %p, in render pass %d\n",
++                    port_trace::name(type), count, indices.address(),
++                    format == SCE_GXM_INDEX_FORMAT_U16 ? "u16" : "u32", instance_count,
++                    static_cast<int>(context.state.features.enable_memory_mapping),
++                    static_cast<int>(context.state.mapping_method),
++                    static_cast<const void *>(context.current_pipeline), static_cast<int>(context.in_renderpass));
++        {
++            const auto *const fragment = reinterpret_cast<const VKFragmentProgram *>(
++                context.record.fragment_program.get(mem) != nullptr
++                    ? context.record.fragment_program.get(mem)->renderer_data.get()
++                    : nullptr);
++            std::printf("port-trace:   blending: %s, write mask %u, src %d dst %d\n",
++                        fragment == nullptr ? "(no fragment program)"
++                        : fragment->blending.blendEnable == vk::True ? "enabled" : "disabled",
++                        fragment == nullptr ? 0u
++                                            : static_cast<unsigned>(fragment->blending.colorWriteMask),
++                        fragment == nullptr ? 0 : static_cast<int>(fragment->blending.srcColorBlendFactor),
++                        fragment == nullptr ? 0 : static_cast<int>(fragment->blending.dstColorBlendFactor));
++        }
++        std::printf("port-trace:   record: colour surface 0x%08x %ux%u stride %u format %d downscale %d, "
++                    "depth 0x%08x, writing_mask %g, is_maskupdate %d, stencil func %d, depth func %d "
++                    "write %d, cull %d, two sided %d, viewport flip %d/%d flat %d, z %.2f/%.2f\n",
++                    r.color_surface.data.address(), r.color_surface.width, r.color_surface.height,
++                    r.color_surface.strideInPixels, static_cast<int>(r.color_surface.colorFormat),
++                    static_cast<int>(r.color_surface.downscale),
++                    r.depth_stencil_surface.depth_data.address(), static_cast<double>(r.writing_mask),
++                    static_cast<int>(r.is_maskupdate),
++                    static_cast<int>(r.front_stencil_state_op.func),
++                    static_cast<int>(r.front_depth_func),
++                    static_cast<int>(r.front_depth_write_mode), static_cast<int>(r.cull_mode),
++                    static_cast<int>(r.two_sided), static_cast<int>(r.viewport_flip[0]),
++                    static_cast<int>(r.viewport_flip[1]), static_cast<int>(r.viewport_flat),
++                    static_cast<double>(r.z_offset), static_cast<double>(r.z_scale));
++    }
++
+     context.check_for_macroblock_change(true);
+ 
+     const bool maskupdate = gxm_fragment_program.is_maskupdate;
+@@ -488,8 +893,12 @@ void draw(VKContext &context, SceGxmPrimitiveType type, SceGxmIndexFormat format
+     }
+ 
+     // can happen with asynchronous pipeline compilation
+-    if (context.current_pipeline == nullptr)
++    if (context.current_pipeline == nullptr) {
++        if (port_trace::draw_enabled()) {
++            std::printf("port-trace:   -> no pipeline, the draw is dropped\n");
++        }
+         return;
++    }
+ 
+     if (config.log_active_shaders) {
+         const std::string hash_text_f = hex_string(context.record.fragment_program.get(mem)->renderer_data->hash);
+@@ -583,6 +992,27 @@ void draw(VKContext &context, SceGxmPrimitiveType type, SceGxmIndexFormat format
+     // bind the vertex streams
+     bind_vertex_streams(context, mem, instance_count, max_index);
+ 
++    if (port_trace::draw_enabled()) {
++        for (int i = 0; i < SCE_GXM_MAX_VERTEX_STREAMS; i++) {
++            if (context.vertex_stream_buffers[i] != nullptr) {
++                std::printf("port-trace:   bound vertex buffer %d %p + %u\n", i,
++                            static_cast<const void *>(context.vertex_stream_buffers[i]),
++                            context.vertex_stream_offsets[i]);
++            }
++        }
++        std::printf("port-trace:   drawIndexed %zu of %s, max index %u, pipeline %p\n", count,
++                    format == SCE_GXM_INDEX_FORMAT_U16 ? "u16" : "u32", max_index,
++                    static_cast<const void *>(context.current_pipeline));
++    }
++
++    if (port_trace::digesting()) {
++        port_trace::digest_draw(context, mem, type, format, indices, count, instance_count, max_index);
++    }
++
++    if (port_trace::image_digesting()) {
++        port_trace::image_digest_draw(context, mem);
++    }
++
+     if (ordered_fetch) {
+         if (ordered_indices) {
+             count = ordered_indices->count;
+diff --git a/vita3k/renderer/src/vulkan/surface_cache.cpp b/vita3k/renderer/src/vulkan/surface_cache.cpp
+index 1a0f731b..7708fe47 100644
+--- a/vita3k/renderer/src/vulkan/surface_cache.cpp
++++ b/vita3k/renderer/src/vulkan/surface_cache.cpp
+@@ -27,9 +27,14 @@
+ 
+ #include <array>
+ #include <util/align.h>
++#include <set>
++#include <tuple>
++
+ #include <util/log.h>
+ #include <util/vector_utils.h>
+ 
++#include "../port_trace.h"
++
+ extern "C" {
+ #include <libswscale/swscale.h>
+ }
+@@ -437,6 +442,13 @@ SurfaceRetrieveResult VKSurfaceCache::retrieve_color_surface_for_framebuffer(Mem
+         surface_usages |= vk::ImageUsageFlagBits::eStorage;
+     image.init_image(surface_usages, vkutil::default_comp_mapping, image_create_flags, image_info_pNext);
+ 
++    port_trace::register_surface_image(address, port_trace::current_frame);
++    {
++        const auto inst = port_trace::get_surface_instance(address);
++        info_added.instance_id = inst.id;
++        info_added.created_frame = inst.created_frame;
++    }
++
+     // do it in the prerender if we read from this texture in the same scene (although this would be useless)
+     vk::CommandBuffer cmd_buffer = context->prerender_cmd;
+     // must do a first transition to draw the placeholder color
+@@ -544,14 +556,37 @@ std::optional<TextureLookupResult> VKSurfaceCache::retrieve_color_surface_as_tex
+         || (base_format == SCE_GXM_COLOR_BASE_FORMAT_U4U4U4U4 && vk_format != vk::Format::eR4G4B4A4UnormPack16);
+     if ((base_format == SCE_GXM_COLOR_BASE_FORMAT_U8U8U8 || info.format == SCE_GXM_COLOR_BASE_FORMAT_U8U8U8
+             || expanded_rgba4)
+-        && base_format != info.format)
++        && base_format != info.format) {
+         // Expanded surfaces cannot be reinterpreted as a different guest format.
+         return std::nullopt;
++    }
+ 
+-    if (tiling != info.tiling || info.stride_bytes != stride_bytes)
+-        // if the tiling is different, also don't try to match them
+-        // about the strides, I've yet to see a case where the byte stride is different
+-        return std::nullopt;
++    if (tiling != info.tiling || info.stride_bytes != stride_bytes) {
++        // In Vulkan, an offscreen color surface image view is already a 2D texel array.
++        // If the texture lookup is an exact address and dimension match for the entire surface,
++        // tiling layout differences (e.g. GXM Tiled surface sampled as GXM Linear texture) can be safely sampled.
++        // A stride or bytes-per-pixel mismatch is never safe: a cached surface with a different
++        // stride belongs to a different allocation that happened to reuse the address.
++        const bool tiling_only = (info.stride_bytes == stride_bytes)
++            && (gxm::bits_per_pixel(base_format) == gxm::bits_per_pixel(info.format));
++        if (ite->first != address || !tiling_only
++            || original_width != info.original_width || original_height != info.original_height) {
++            // One line per distinct refused allocation: this is the branch that used to hand a menu
++            // draw the race's HDR framebuffer because the address had been reused (ANOM-050's
++            // neighbour). Naming the address, both strides and both formats is what makes the next
++            // report a fact instead of a hypothesis.
++            static std::set<std::tuple<uint32_t, uint32_t, uint32_t>> refused;
++            if (refused.insert({ address, stride_bytes, info.stride_bytes }).second) {
++                std::fprintf(stderr,
++                             "SURF_CACHE_REFUSED: addr=0x%x ite=0x%x tex=%ux%u tiling=%d/%d "
++                             "stride=%u/%u bpp=%u/%u - the cached surface is a different allocation\n",
++                             address, ite->first, original_width, original_height, (int)tiling,
++                             (int)info.tiling, stride_bytes, info.stride_bytes,
++                             gxm::bits_per_pixel(base_format) / 8, gxm::bits_per_pixel(info.format) / 8);
++            }
++            return std::nullopt;
++        }
++    }
+ 
+     // Check if we can use this surface
+     bool addr_in_range_of_cache = ((address + total_surface_size) <= (ite->first + info.total_bytes + 4));
+@@ -814,11 +849,13 @@ SurfaceRetrieveResult VKSurfaceCache::retrieve_depth_stencil_for_framebuffer(Sce
+             || cached_info->stride_samples != depth_stencil->get_stride()
+             || cached_info->tiling != tiling;
+ 
+-        if (!need_remake)
++        if (!need_remake) {
++            cached_info->last_frame_rendered = port_trace::current_frame;
+             return {
+                 cached_info->texture.view,
+                 &cached_info->texture
+             };
++        }
+     } else {
+         // retrieve a new depth stencil
+         cached_info = ds_surface_queue.get_lru();
+@@ -862,9 +899,9 @@ SurfaceRetrieveResult VKSurfaceCache::retrieve_depth_stencil_for_framebuffer(Sce
+ 
+     vkutil::Image &image = cached_info->texture;
+ 
+-    // use prerender cmd in case we read from the depth buffer (although I really doubt this could happen)
++    cached_info->last_frame_rendered = port_trace::current_frame;
+     VKContext *context = reinterpret_cast<VKContext *>(state.context);
+-    vk::CommandBuffer cmd_buffer = context->prerender_cmd;
++    vk::CommandBuffer cmd_buffer = context ? context->prerender_cmd : vk::CommandBuffer{};
+ 
+     image.width = width;
+     image.height = height;
+@@ -1567,10 +1604,25 @@ std::vector<uint32_t> VKSurfaceCache::dump_frame(Ptr<const void> address, uint32
+     --ite;
+ 
+     const ColorSurfaceCacheInfo &info = *ite->second;
++    if (!info.texture.image) {
++        return {};
++    }
++
++    uint32_t bpp = gxm::bits_per_pixel(info.format) / 8;
++    if (bpp == 0)
++        bpp = 4;
++
++    uint32_t pitch_byte = info.stride_bytes;
++    if (pitch != 0) {
++        if (pitch * bpp == info.stride_bytes) {
++            pitch_byte = pitch * bpp;
++        } else if (pitch * 4 == info.stride_bytes) {
++            pitch_byte = pitch * 4;
++        }
++    }
+ 
+     const uint32_t data_delta = address.address() - ite->first;
+-    const uint32_t pitch_byte = pitch * 4;
+-    if (info.stride_bytes != pitch_byte || data_delta % pitch_byte != 0)
++    if (pitch_byte == 0 || (info.stride_bytes != pitch_byte && pitch != 0) || (data_delta % pitch_byte != 0))
+         return {};
+ 
+     const uint32_t line_delta = static_cast<uint32_t>((data_delta / pitch_byte) * state.res_multiplier);
+@@ -1578,16 +1630,22 @@ std::vector<uint32_t> VKSurfaceCache::dump_frame(Ptr<const void> address, uint32
+         return {};
+ 
+     const uint32_t real_height = std::min(height, info.height - line_delta);
++    if (width == 0 || real_height == 0)
++        return {};
+ 
+-    std::vector<uint32_t> frame(width * height, 0);
++    const size_t total_bytes = static_cast<size_t>(width) * real_height * bpp;
++    std::vector<uint32_t> frame((total_bytes + 3) / 4, 0);
+ 
+     // we need a temporary buffer and command buffer for this
+     // this is a raii buffer, it will be destroyed at the end of this function
+-    vkutil::Buffer temp_buff(width * height * 4);
++    vkutil::Buffer temp_buff(total_bytes);
+     temp_buff.init_buffer(vk::BufferUsageFlagBits::eTransferDst, vkutil::vma_mapped_alloc);
+     vk::CommandBuffer cmd_buffer = vkutil::create_single_time_command(state.device, state.general_command_pool);
+ 
+-    // layout is general, we can directly copy from it
++    vk::ImageLayout layout = vkutil::get_underlying_layout(info.texture.layout);
++    if (layout == vk::ImageLayout::eUndefined)
++        layout = vk::ImageLayout::eGeneral;
++
+     vk::BufferImageCopy image_copy{
+         .bufferOffset = 0,
+         .bufferRowLength = width,
+@@ -1596,17 +1654,67 @@ std::vector<uint32_t> VKSurfaceCache::dump_frame(Ptr<const void> address, uint32
+         .imageOffset = { 0, static_cast<int>(line_delta), 0 },
+         .imageExtent = { width, real_height, 1 }
+     };
+-    cmd_buffer.copyImageToBuffer(info.texture.image, vk::ImageLayout::eGeneral, temp_buff.buffer, image_copy);
++    cmd_buffer.copyImageToBuffer(info.texture.image, layout, temp_buff.buffer, image_copy);
+ 
+     // this will cause a waitIdle, not an issue
+     {
+         std::lock_guard<std::mutex> lock(state.queue_mutex);
+         vkutil::end_single_time_command(state.device, state.general_queue, state.general_command_pool, cmd_buffer);
+     }
++    state.device.waitIdle();
++    state.allocator.invalidateAllocation(temp_buff.allocation, 0, VK_WHOLE_SIZE);
+ 
+-    memcpy(frame.data(), temp_buff.mapped_data, frame.size() * 4);
++    if (temp_buff.mapped_data != nullptr) {
++        memcpy(frame.data(), temp_buff.mapped_data, total_bytes);
++    }
+ 
+     return frame;
+ }
+ 
++std::vector<VKSurfaceCache::ColorSurfaceInfoSummary> VKSurfaceCache::get_color_surfaces_info() const {
++    std::vector<ColorSurfaceInfoSummary> result;
++    result.reserve(color_address_lookup.size());
++    for (const auto &[addr, info] : color_address_lookup) {
++        if (info == nullptr)
++            continue;
++        uint32_t bpp = gxm::bits_per_pixel(info->format) / 8;
++        if (bpp == 0)
++            bpp = 4;
++        result.push_back(ColorSurfaceInfoSummary{
++            .address = addr,
++            .width = info->original_width != 0 ? info->original_width : info->width,
++            .height = info->original_height != 0 ? info->original_height : info->height,
++            .gxm_format = info->format,
++            .vk_format = info->texture.format,
++            .bpp = bpp,
++            .instance_id = info->instance_id,
++            .created_frame = info->created_frame,
++        });
++    }
++    return result;
++}
++
++std::optional<VKSurfaceCache::ColorSurfaceInfoSummary> VKSurfaceCache::get_color_surface_info(Address address) const {
++    auto ite = color_address_lookup.upper_bound(address);
++    if (ite == color_address_lookup.begin())
++        return std::nullopt;
++    --ite;
++    const ColorSurfaceCacheInfo &info = *ite->second;
++    if (address < ite->first || address >= ite->first + info.total_bytes)
++        return std::nullopt;
++    uint32_t bpp = gxm::bits_per_pixel(info.format) / 8;
++    if (bpp == 0)
++        bpp = 4;
++    return ColorSurfaceInfoSummary{
++        .address = ite->first,
++        .width = info.original_width != 0 ? info.original_width : info.width,
++        .height = info.original_height != 0 ? info.original_height : info.height,
++        .gxm_format = info.format,
++        .vk_format = info.texture.format,
++        .bpp = bpp,
++        .instance_id = info.instance_id,
++        .created_frame = info.created_frame,
++    };
++}
++
+ } // namespace renderer::vulkan
+diff --git a/vita3k/renderer/src/vulkan/texture.cpp b/vita3k/renderer/src/vulkan/texture.cpp
+index ae3fa2d4..15c5c370 100644
+--- a/vita3k/renderer/src/vulkan/texture.cpp
++++ b/vita3k/renderer/src/vulkan/texture.cpp
+@@ -27,6 +27,8 @@
+ #include <util/align.h>
+ #include <vkutil/vkutil.h>
+ 
++#include "../port_trace.h"
++
+ namespace renderer::vulkan {
+ 
+ // return if this format can be used to read a depth stencil buffer
+@@ -106,6 +108,21 @@ void sync_texture(VKContext &context, MemState &mem, std::size_t index, SceGxmTe
+         context.shader_hints.fragment_textures[index] = format;
+     }
+ 
++    if (port_trace::digesting()) {
++        /* The texture is bound as the renderer walks the command stream, so it is digested here and
++         * not in the draw (which no longer has the guest texture). What matters for the comparison is
++         * the *source* bytes: the guest memory the texture points at, whether the game wrote it or
++         * the GPU rendered it. The size is the first mip's, capped so a pathological size cannot turn
++         * a bounded digest run into a long one. */
++        const std::uint32_t texture_size = std::min<std::uint32_t>(
++            gxm::texture_size_first_mip(texture), 4u * 1024u * 1024u);
++        port_trace::emit("port-digest-tex: f=%u unit %zu%s addr 0x%08x size %u fmt %u hash %016llx\n",
++            port_trace::current_frame, index >= SCE_GXM_MAX_TEXTURE_UNITS ? index - SCE_GXM_MAX_TEXTURE_UNITS : index,
++            index >= SCE_GXM_MAX_TEXTURE_UNITS ? "v" : "f", static_cast<std::uint32_t>(texture.data_addr << 2),
++            texture_size, static_cast<unsigned>(format),
++            static_cast<unsigned long long>(renderer::texture::hash_texture_data(texture, texture_size, mem)));
++    }
++
+     std::optional<TextureLookupResult> lookup_result = std::nullopt;
+ 
+     SceGxmColorBaseFormat format_target_of_texture;
+@@ -126,7 +143,30 @@ void sync_texture(VKContext &context, MemState &mem, std::size_t index, SceGxmTe
+     if (lookup_result.has_value()) {
+         // get the sampler now
+         context.state.texture_cache.cache_and_bind_sampler(texture, is_depth_surface);
++        if (port_trace::image_digesting() && !is_depth_surface && index < 32) {
++            port_trace::BoundSurfaceTexture &bst = port_trace::current_surface_textures[index];
++            bst.active = true;
++            bst.unit = static_cast<std::uint32_t>(index >= SCE_GXM_MAX_TEXTURE_UNITS ? index - SCE_GXM_MAX_TEXTURE_UNITS : index);
++            bst.is_vertex = (index >= SCE_GXM_MAX_TEXTURE_UNITS);
++            bst.address = static_cast<std::uint32_t>(texture.data_addr << 2);
++            bst.width = gxm::get_width(texture);
++            bst.height = gxm::get_height(texture);
++            bst.stride = gxm::get_stride_in_bytes(texture);
++            auto inst = port_trace::get_surface_instance(bst.address);
++            if (inst.id == 0) {
++                auto cs_info = context.state.surface_cache.get_color_surface_info(bst.address);
++                if (cs_info.has_value()) {
++                    inst.id = cs_info->instance_id;
++                    inst.created_frame = cs_info->created_frame;
++                }
++            }
++            bst.instance_id = inst.id;
++            bst.created_frame = inst.created_frame;
++        }
+     } else {
++        if (port_trace::image_digesting() && index < 32) {
++            port_trace::current_surface_textures[index].active = false;
++        }
+         context.state.texture_cache.cache_and_bind_texture(texture, mem);
+         auto &image = context.state.texture_cache.current_texture->texture;
+         lookup_result = TextureLookupResult{

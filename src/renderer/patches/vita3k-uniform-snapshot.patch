@@ -1,0 +1,115 @@
+Uniform-block snapshot: the renderer can take a host pointer to the block's bytes instead of reading guest memory.
+
+diff --git a/vita3k/renderer/include/renderer/commands.h b/vita3k/renderer/include/renderer/commands.h
+index e00782c0..374afb18 100644
+--- a/vita3k/renderer/include/renderer/commands.h
++++ b/vita3k/renderer/include/renderer/commands.h
+@@ -98,7 +98,9 @@ constexpr std::size_t MAX_COMMAND_DATA_SIZE = 0x20;
+ struct Command {
+     enum {
+         FLAG_FROM_HOST = 1 << 0,
+-        FLAG_NO_FREE = 1 << 1
++        FLAG_NO_FREE = 1 << 1,
++        // SetState(UniformBuffer): command data +15 holds a host pointer to a snapshot of the block (port)
++        FLAG_HOST_SNAPSHOT = 1 << 2
+     };
+ 
+     CommandOpcode opcode;
+diff --git a/vita3k/renderer/include/renderer/vulkan/functions.h b/vita3k/renderer/include/renderer/vulkan/functions.h
+index e791167e..e35bddf3 100644
+--- a/vita3k/renderer/include/renderer/vulkan/functions.h
++++ b/vita3k/renderer/include/renderer/vulkan/functions.h
+@@ -40,7 +40,7 @@ void new_frame(VKContext &context);
+ void signal_sync_object(VKState &state, SceGxmSyncObject *sync_object, uint32_t timestamp);
+ 
+ void set_context(VKContext &context, MemState &mem, VKRenderTarget *rt, const FeatureState &features);
+-void set_uniform_buffer(VKContext &context, MemState &mem, const ShaderProgram *program, const bool vertex_shader, const int block_num, const int size, Ptr<uint8_t> data);
++void set_uniform_buffer(VKContext &context, MemState &mem, const ShaderProgram *program, const bool vertex_shader, const int block_num, const int size, Ptr<uint8_t> data, const uint8_t *host_data = nullptr);
+ 
+ void sync_clipping(VKContext &context);
+ void sync_stencil_func(VKContext &context, const bool is_back);
+diff --git a/vita3k/renderer/src/state_set.cpp b/vita3k/renderer/src/state_set.cpp
+index e983487e..5f1caca3 100644
+--- a/vita3k/renderer/src/state_set.cpp
++++ b/vita3k/renderer/src/state_set.cpp
+@@ -115,6 +115,8 @@ COMMAND_SET_STATE(uniform_buffer) {
+     const bool is_vertex = helper.pop<bool>();
+     const int block_num = helper.pop<int>();
+     const std::uint32_t size = helper.pop<std::uint32_t>();
++    // Port: a snapshot of the block taken when the guest bound it (the guest rewrites the ring after)
++    const uint8_t *const host_data = (helper.cmd->flags & Command::FLAG_HOST_SNAPSHOT) ? helper.pop<const uint8_t *>() : nullptr;
+ 
+     renderer::ShaderProgram *program = is_vertex ? reinterpret_cast<ShaderProgram *>(render_context->record.vertex_program.get(mem)->renderer_data.get())
+                                                  : reinterpret_cast<ShaderProgram *>(render_context->record.fragment_program.get(mem)->renderer_data.get());
+@@ -125,7 +127,7 @@ COMMAND_SET_STATE(uniform_buffer) {
+         break;
+ 
+     case Backend::Vulkan:
+-        vulkan::set_uniform_buffer(*reinterpret_cast<vulkan::VKContext *>(render_context), mem, program, is_vertex, block_num, size, data);
++        vulkan::set_uniform_buffer(*reinterpret_cast<vulkan::VKContext *>(render_context), mem, program, is_vertex, block_num, size, data, host_data);
+         break;
+ 
+     default:
+@@ -137,7 +139,8 @@ COMMAND_SET_STATE(uniform_buffer) {
+     if (offset != static_cast<uint32_t>(-1) && config.log_active_shaders) {
+         const int base_binding_ubo_relative = is_vertex ? 0 : (SCE_GXM_REAL_MAX_UNIFORM_BUFFER + 1);
+ 
+-        std::vector<uint8_t> my_data(data.get(mem), data.get(mem) + size);
++        const uint8_t *const src = host_data ? host_data : data.get(mem);
++        std::vector<uint8_t> my_data(src, src + size);
+         render_context->ubo_data[base_binding_ubo_relative + block_num] = std::move(my_data);
+     }
+ }
+diff --git a/vita3k/renderer/src/vulkan/scene.cpp b/vita3k/renderer/src/vulkan/scene.cpp
+index eb5cd5c6..133adb1d 100644
+--- a/vita3k/renderer/src/vulkan/scene.cpp
++++ b/vita3k/renderer/src/vulkan/scene.cpp
+@@ -363,7 +363,7 @@ void image_digest_draw(renderer::vulkan::VKContext &context, MemState &mem) {
+ 
+ namespace renderer::vulkan {
+ 
+-void set_uniform_buffer(VKContext &context, MemState &mem, const ShaderProgram *program, const bool vertex_shader, const int block_num, const int size, Ptr<uint8_t> data) {
++void set_uniform_buffer(VKContext &context, MemState &mem, const ShaderProgram *program, const bool vertex_shader, const int block_num, const int size, Ptr<uint8_t> data, const uint8_t *host_data) {
+     auto offset = program->uniform_buffer_data_offsets.at(block_num);
+     if (offset == static_cast<std::uint32_t>(-1)) {
+         return;
+@@ -375,8 +375,19 @@ void set_uniform_buffer(VKContext &context, MemState &mem, const ShaderProgram *
+     }
+     if (context.state.features.enable_memory_mapping) {
+         if (context.state.mapping_method == MappingMethod::DoubleBuffer) {
+-            // we must always cover everything as some small part of the buffer may get changed only
+-            context.state.buffer_trapping.access_buffer(data.address(), data_size_upload, mem, false, true);
++            if (host_data) {
++                // port snapshot: copy the block as it was bound straight into the mirror, no trapping
++                auto &mapped = context.state.mapped_memories;
++                auto mem_it = mapped.lower_bound(data.address());
++                if (mem_it != mapped.end() && mem_it->first <= data.address() && mem_it->first + mem_it->second.size >= data.address() + data_size_upload) {
++                    memcpy(reinterpret_cast<uint8_t *>(std::get<vkutil::Buffer>(mem_it->second.buffer_impl).mapped_data) + (data.address() - mem_it->first), host_data, data_size_upload);
++                } else {
++                    LOG_ERROR("Uniform snapshot at address {} is not completely mapped", log_hex(data.address()));
++                }
++            } else {
++                // we must always cover everything as some small part of the buffer may get changed only
++                context.state.buffer_trapping.access_buffer(data.address(), data_size_upload, mem, false, true);
++            }
+         }
+ 
+         const uint64_t buffer_address = context.state.get_matching_device_address(data.address());
+@@ -395,7 +406,7 @@ void set_uniform_buffer(VKContext &context, MemState &mem, const ShaderProgram *
+                 context.vertex_uniform_storage_allocated = true;
+             }
+ 
+-            context.vertex_uniform_stream_ring_buffer.copy(context.prerender_cmd, data_size_upload, data.get(mem), offset_start_upload);
++            context.vertex_uniform_stream_ring_buffer.copy(context.prerender_cmd, data_size_upload, host_data ? host_data : data.get(mem), offset_start_upload);
+         } else {
+             if (!context.fragment_uniform_storage_allocated) {
+                 // Allocate a region for it. Don't worry though, when the shader program is changed
+@@ -403,7 +414,7 @@ void set_uniform_buffer(VKContext &context, MemState &mem, const ShaderProgram *
+                 context.fragment_uniform_storage_allocated = true;
+             }
+ 
+-            context.fragment_uniform_stream_ring_buffer.copy(context.prerender_cmd, data_size_upload, data.get(mem), offset_start_upload);
++            context.fragment_uniform_stream_ring_buffer.copy(context.prerender_cmd, data_size_upload, host_data ? host_data : data.get(mem), offset_start_upload);
+         }
+     }
+ }

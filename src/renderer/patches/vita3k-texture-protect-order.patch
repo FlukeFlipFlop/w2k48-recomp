@@ -1,0 +1,131 @@
+Texture cache: protect the texture's pages before reading its bytes, and make the dirty flags atomic.
+
+Today the cache uploads (reads the guest bytes), then clears `dirty`, then registers the read-only protect.
+A guest store that lands between the read and the protect is never trapped, so the stale texture stays.
+With one thread nothing can interleave; with the renderer on its own thread the guest can. The protect and
+the `dirty = false` now come first, so a later store faults and sets `dirty` (the next bind re-uploads, a
+torn read is repaired) and an earlier one is seen by the read. `TextureCacheInfo::dirty` and
+`TrappedBuffer::dirty` are written by the page-fault handler on the guest thread and read by the renderer
+thread, so they are std::atomic<bool>. BufferTrapping::access_buffer already protects before it copies.
+
+Cache eviction needs no change: the protect callback captures `info`, a slot of the fixed-size
+`texture_queue.items` vector (allocated once in TextureCache init, never resized), and compares the slot's
+descriptor with the one it was registered for before setting `dirty`, so a callback that outlives its
+texture's eviction either does nothing or marks a re-cached identical descriptor dirty (a spurious upload).
+
+W2048_TEXTURE_CACHE_SIZE=<n> (8..4096) shrinks the cache so eviction can be exercised.
+
+diff --git a/vita3k/renderer/include/renderer/texture_cache.h b/vita3k/renderer/include/renderer/texture_cache.h
+index db9a2eff..cae6fdd4 100644
+--- a/vita3k/renderer/include/renderer/texture_cache.h
++++ b/vita3k/renderer/include/renderer/texture_cache.h
+@@ -22,6 +22,7 @@
+ #include <util/fs.h>
+ 
+ #include <array>
++#include <atomic>
+ #include <cstdint>
+ #include <memory>
+ #include <string_view>
+@@ -52,8 +53,8 @@ struct TextureCacheInfo {
+     int index = 0;
+     uint32_t texture_size = 0;
+     bool use_hash = false;
+-    // no need for it to be atomic
+-    bool dirty = false;
++    // written by the page-fault handler (guest thread), read by the thread that binds textures
++    std::atomic<bool> dirty{ false };
+     // used for texture importation
+     bool is_imported = false;
+     bool is_srgb = false;
+diff --git a/vita3k/renderer/include/renderer/vulkan/types.h b/vita3k/renderer/include/renderer/vulkan/types.h
+index 690892e0..0383fae4 100644
+--- a/vita3k/renderer/include/renderer/vulkan/types.h
++++ b/vita3k/renderer/include/renderer/vulkan/types.h
+@@ -17,6 +17,8 @@
+ 
+ #pragma once
+ 
++#include <atomic>
++
+ #include <renderer/texture_cache.h>
+ #include <renderer/types.h>
+ #include <shader/uniform_block.h>
+@@ -146,8 +148,8 @@ struct TrappedBuffer {
+     uint32_t size;
+     // used by the index buffer to keep the max index
+     uint32_t extra;
+-    // no need for it to be atomic
+-    bool dirty = false;
++    // written by the page-fault handler, read by the thread that executes draws
++    std::atomic<bool> dirty{ false };
+     uint8_t *mapped_location;
+ 
+     TrappedBuffer() {}
+diff --git a/vita3k/renderer/src/texture/cache.cpp b/vita3k/renderer/src/texture/cache.cpp
+index c6b008e2..51bb6a4e 100644
+--- a/vita3k/renderer/src/texture/cache.cpp
++++ b/vita3k/renderer/src/texture/cache.cpp
+@@ -296,13 +296,20 @@ bool TextureCache::init(const bool hashless_texture_cache, const fs::path &textu
+     use_protect = hashless_texture_cache;
+ 
+     // initialize the texture queue
+-    texture_queue.init(TextureCacheSize);
++    // W2048_TEXTURE_CACHE_SIZE=<8..TextureCacheSize>: a smaller cache, to exercise eviction (diagnostic)
++    size_t cache_size = TextureCacheSize;
++    if (const char *env = std::getenv("W2048_TEXTURE_CACHE_SIZE")) {
++        const size_t wanted = static_cast<size_t>(std::strtoul(env, nullptr, 0));
++        if (wanted >= 8 && wanted < cache_size)
++            cache_size = wanted;
++    }
++    texture_queue.init(cache_size);
+     // set the proper index of each entry
+-    for (size_t i = 0; i < TextureCacheSize; i++)
++    for (size_t i = 0; i < cache_size; i++)
+         texture_queue.items[i].content.index = static_cast<int>(i);
+ 
+     // prevent stutter caused by the hashmap resizing
+-    texture_lookup.reserve(TextureCacheSize);
++    texture_lookup.reserve(cache_size);
+ 
+     use_sampler_cache = sampler_cache_size > 0;
+     if (use_sampler_cache) {
+@@ -801,6 +808,20 @@ void TextureCache::cache_and_bind_texture(const SceGxmTexture &gxm_texture, MemS
+         if (export_textures && !importing_texture)
+             export_select(gxm_texture);
+ 
++        // Protect *before* reading the bytes: a guest store that lands after the protect faults and sets
++        // dirty (the next bind uploads again); a store before it is seen by the read below. With the
++        // protect after the read, a store in between is never trapped and the stale texture stays.
++        if (!info->use_hash) {
++            info->dirty = false;
++            add_protect(mem, range_protect_begin, range_protect_end - range_protect_begin, MemPerm::ReadOnly, [info, texture_repr](Address, bool) {
++                if (memcmp(&info->texture, &texture_repr, sizeof(SceGxmTexture)) == 0) {
++                    info->dirty = true;
++                }
++
++                return true;
++            });
++        }
++
+         // W2048_TRACE_TEXUPLOAD=1: one line per upload with why it happened (first sight of this
+         // descriptor; seen before and evicted; cached but the page-dirty flag / hash said changed,
+         // and whether the source bytes really differ from the previous upload of that descriptor).
+@@ -839,17 +860,6 @@ void TextureCache::cache_and_bind_texture(const SceGxmTexture &gxm_texture, MemS
+                 static_cast<unsigned long long>(trace_hash));
+         }
+ 
+-        if (!info->use_hash) {
+-            info->dirty = false;
+-            add_protect(mem, range_protect_begin, range_protect_end - range_protect_begin, MemPerm::ReadOnly, [info, texture_repr](Address, bool) {
+-                if (memcmp(&info->texture, &texture_repr, sizeof(SceGxmTexture)) == 0) {
+-                    info->dirty = true;
+-                }
+-
+-                return true;
+-            });
+-        }
+-
+         upload_done();
+         if (export_textures && !importing_texture)
+             export_done();

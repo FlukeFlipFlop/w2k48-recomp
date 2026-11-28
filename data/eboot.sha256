@@ -1,0 +1,2 @@
+f68bcfa1b9bfce6f3e8c2a13d7cb0d0f5da22c63e17a2e9694ac6ec72f661f14  eboot_origin.bin (PCSA00015_patch.zip, APP_VER 01.04)
+3a6d0ce276d5db48fab67385b23956498850ab9a909a43eee8afa84e13e496b6  eboot.elf (decrypted ELF of eboot_origin.bin above; build/game/eboot.elf, checked by make check-setup)

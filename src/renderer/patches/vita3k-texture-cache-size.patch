@@ -1,0 +1,13 @@
+diff --git a/vita3k/renderer/include/renderer/texture_cache.h b/vita3k/renderer/include/renderer/texture_cache.h
+index 10537eea..db9a2eff 100644
+--- a/vita3k/renderer/include/renderer/texture_cache.h
++++ b/vita3k/renderer/include/renderer/texture_cache.h
+@@ -43,7 +43,7 @@ struct YUVConversionCache {
+ };
+ 
+ enum class Backend : uint32_t;
+-static constexpr size_t TextureCacheSize = 1024;
++static constexpr size_t TextureCacheSize = 4096;
+ 
+ typedef std::array<uint32_t, 4> TextureGxmDataRepr;
+ struct TextureCacheInfo {
