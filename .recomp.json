@@ -1,0 +1,17 @@
+{
+  "$schema": "https://recomp.fyi/schema/v1.json",
+  "game": "WipEout 2048",
+  "wikidata": "Q3070290",
+  "system": "PS Vita",
+  "type": "recomp",
+  "original": { "region": "USA", "revision": "1.04" },
+  "project": "Wave Race 64 Recompiled",
+  "status": "released",
+  "targets": ["Linux", "Steam Deck"],
+  "toolchain": "Unspecified",
+  "approach": "Static Dynarmic translation, callchain optimization and HLE optimizations. Vita3K renderer.",
+  "maintainers": [{ "name": "FlukeFlipFlop", "link": "https://github.com/FlukeFlipFlop" }],
+  "links": [],
+  "help": ["Windows port"],
+  "notes": "Should be fully playable, with local adhoc and experimental online matchmaking"
+}
