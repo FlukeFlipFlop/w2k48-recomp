@@ -5,7 +5,7 @@
   "system": "PS Vita",
   "type": "recomp",
   "original": { "region": "USA", "revision": "1.04" },
-  "project": "Wave Race 64 Recompiled",
+  "project": "W2K48-recomp",
   "status": "released",
   "targets": ["Linux", "Steam Deck"],
   "toolchain": "Unspecified",
